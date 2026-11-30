@@ -33,6 +33,7 @@ public partial class MailForm
         public bool OutgoingStartTls { get; set; }
         public IMailbox? Mailbox { get; set; } = mailbox;
         public bool HasSavedSignIn { get; set; }
+        public SavedSignIn? SignIn { get; set; }
         public bool ConnectionFailed { get; set; }
         public Action? PromptForPassword { get; set; }
 
@@ -122,7 +123,10 @@ public partial class MailForm
                 restored.HasSavedSignIn = signIn is not null;
                 if (signIn?.ConnectionKey == restored.ConnectionKey() && restored.ValidateConnection() is null &&
                     !string.IsNullOrEmpty(signIn.IncomingPassword) && !string.IsNullOrEmpty(signIn.OutgoingPassword))
+                {
                     restored.Mailbox = restored.CreateMailbox(signIn);
+                    restored.SignIn = signIn;
+                }
             }
             catch (Exception error) when (error is Win32Exception or JsonException)
             {
@@ -431,7 +435,6 @@ public partial class MailForm
     }
 
     private ReleaseUpdate.StagedRelease? pendingUpdate;
-    private bool restartingForUpdateAsAdministrator;
     private readonly Panel updateNoticeSpacing = new() { Dock = DockStyle.Bottom, Height = 6, Visible = false };
     private DateTimeOffset lastUpdateCheck;
     private Version? availableUpdate;
@@ -461,7 +464,7 @@ public partial class MailForm
         Shown += async (_, _) =>
         {
             timer.Start();
-            bool installingAsAdministrator = Environment.GetCommandLineArgs().Contains(ReleaseUpdate.AdministratorUpdateArgument);
+            bool installingAsAdministrator = ReleaseUpdate.IsAdministratorUpdate;
             await CheckForUpdateAsync(automatic: !installingAsAdministrator, onStartup: true);
         };
     }
@@ -506,21 +509,9 @@ public partial class MailForm
                 ThemedPopup.Show(this, "Lit3Mail is up to date.", "Updates");
                 return;
             }
-            if (ReleaseUpdate.RequiresAdministrator())
-            {
-                if (ThemedPopup.Show(this,
-                        "Lit3Mail needs administrator permission to replace files in its installation folder. Restart as administrator to install the update?",
-                        "Updates", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
-                {
-                    restartingForUpdateAsAdministrator = true;
-                    Close();
-                    if (backgroundShutdown)
-                        await backgroundShutdownCompletion;
-                }
-                return;
-            }
-
-            if (ThemedPopup.Show(this, $"Download and install Lit3Mail {release.Version}? The app will restart.",
+            string permission = ReleaseUpdate.RequiresAdministrator()
+                ? " Windows will ask for administrator permission to replace the program files." : "";
+            if (ThemedPopup.Show(this, $"Download and install Lit3Mail {release.Version}? The app will restart.{permission}",
                     "Updates", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
                 return;
 
@@ -548,7 +539,6 @@ public partial class MailForm
         }
         finally
         {
-            restartingForUpdateAsAdministrator = false;
             pendingUpdate = null;
             staging?.Dispose();
             checkingForUpdate = false;
@@ -940,7 +930,7 @@ public partial class MailForm
         });
 
         var smtpPassword = AddText("SMTP Password", account.Mailbox is null ? "" : passwordMask, _ => { }, password: true);
-        var samePassword = new CheckBox { Text = "Same as IMAP Password", AutoSize = true, Checked = true };
+        var samePassword = new CheckBox { Text = "Same as IMAP Password", AutoSize = true, Checked = account.SignIn?.UsesSamePassword ?? true };
         AddRow("", samePassword);
         smtpPassword.Enabled = !samePassword.Checked;
         samePassword.CheckedChanged += (_, _) => smtpPassword.Enabled = !samePassword.Checked;
@@ -967,12 +957,12 @@ public partial class MailForm
             account.OutgoingHost, account.OutgoingPort, account.OutgoingUser, account.OutgoingUsesEmail, account.OutgoingStartTls,
             account.Mailbox);
         var connectedSettings = account.Mailbox is null ? null : CaptureConnectionSettings();
-        SavedSignIn? resetSignIn = null;
+        SavedSignIn? resetSignIn = account.SignIn;
         bool restoringConnectionSettings = false;
 
         string? activeKey = account.Mailbox is null ? null : account.ConnectionKey();
 
-        SavedSignIn? sessionSignIn = null;
+        SavedSignIn? sessionSignIn = account.SignIn;
 
         void UpdateConnectionState()
         {
@@ -988,6 +978,7 @@ public partial class MailForm
             CancelBackgroundCache(account);
             activeKey = null;
             account.Mailbox = null;
+            account.SignIn = null;
             sessionSignIn = null;
             if (imapPassword.Text == passwordMask) imapPassword.Clear();
             if (smtpPassword.Text == passwordMask) smtpPassword.Clear();
@@ -1040,8 +1031,9 @@ public partial class MailForm
                 account.ConnectionFailed = false;
                 activeKey = account.ConnectionKey();
                 sessionSignIn = resetSignIn;
+                account.SignIn = resetSignIn;
                 imapPassword.Text = smtpPassword.Text = passwordMask;
-                samePassword.Checked = resetSignIn is null || resetSignIn.IncomingPassword == resetSignIn.OutgoingPassword;
+                samePassword.Checked = resetSignIn?.UsesSamePassword ?? true;
                 UpdateConnectionState();
                 RebuildFolders(account, "Inbox");
                 status.Text = "Connection settings restored to the last sign-in.";
@@ -1106,12 +1098,14 @@ public partial class MailForm
             activeKey = signIn.ConnectionKey;
             CancelBackgroundCache(account);
             account.Mailbox = mailbox;
+            account.SignIn = signIn;
             account.ConnectionFailed = false;
             sessionSignIn = signIn;
             resetSignIn = signIn;
             connectedSettings = CaptureConnectionSettings();
             resetConnection.Enabled = true;
             imapPassword.Text = smtpPassword.Text = passwordMask;
+            samePassword.Checked = signIn.UsesSamePassword;
             UpdateConnectionState();
             account.Counts = new Dictionary<string, FolderCount>();
             account.CountsUpdatedAt = default;

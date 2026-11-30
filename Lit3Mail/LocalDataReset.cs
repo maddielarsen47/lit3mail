@@ -38,6 +38,8 @@ internal static class LocalDataReset
             throw new InvalidOperationException("The local data reset request is invalid.");
 
         // Keep the request until every step succeeds so a failed reset can be retried.
+        using var database = new LocalDatabase(request.DatabasePath);
+        database.EnsureLease();
         foreach (var account in request.AccountIds)
             deleteSignIn(account);
         SqliteConnection.ClearAllPools();

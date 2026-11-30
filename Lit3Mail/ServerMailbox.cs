@@ -1,5 +1,4 @@
 using System.Runtime.CompilerServices;
-using System.Collections.Concurrent;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -31,7 +30,7 @@ internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing
         ("Archive", SpecialFolder.Archive, FolderAttributes.Archive), ("Trash", SpecialFolder.Trash, FolderAttributes.Trash)
     ];
 
-    private readonly ConcurrentDictionary<Guid, (string Folder, uint Validity, UniqueId Uid)> messages = new();
+    private readonly BoundedCache<Guid, (string Folder, uint Validity, UniqueId Uid)> messages = new(20_000);
     private readonly SemaphoreSlim flagUpdateGate = new(1, 1);
     private readonly Dictionary<Guid, PreviewStructure> previewStructures = new();
     private readonly Queue<Guid> previewStructureOrder = new();
@@ -494,9 +493,33 @@ internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing
     private async Task<(IMailFolder Folder, UniqueId Uid)> OpenMessageFolderAsync(
         ImapClient client, Guid id, FolderAccess access, CancellationToken token)
     {
-        if (!messages.TryGetValue(id, out var message))
-            throw new InvalidOperationException("Refresh the folder to load this message.");
         await ConnectAsync(client, incoming, token);
+        if (!messages.TryGetValue(id, out var message))
+        {
+            // An evicted location can be recovered from the stable message ID.
+            // Do not retain every message ever listed just to keep old previews usable.
+            var listed = await ListPersonalFoldersAsync(client, StatusItems.None, token);
+            var standard = await FindFoldersAsync(client, token, listedFolders: listed);
+            foreach (var remote in standard.Values.Concat(listed).Where(CanOpenFolder)
+                .DistinctBy(folder => folder.FullName))
+            {
+                token.ThrowIfCancellationRequested();
+                if (SupportsGmailLabels(client) && IsExcludedGmailFolder(remote))
+                    continue;
+                try { await remote.OpenAsync(FolderAccess.ReadOnly, token); }
+                catch (FolderNotFoundException) { continue; }
+                catch (ImapCommandException) { continue; } // A listed folder may no longer be accessible.
+                var uids = await remote.SearchAsync(SearchQuery.All, token);
+                var uid = uids.FirstOrDefault(uid => MessageIdFor(remote, uid) == id);
+                if (!uid.IsValid)
+                    continue;
+                RegisterMessage(remote, uid);
+                if (access != FolderAccess.ReadOnly)
+                    await remote.OpenAsync(access, token);
+                return (remote, uid);
+            }
+            throw new InvalidOperationException("The message is no longer available. Refresh the folder and try again.");
+        }
         var folder = await client.GetFolderAsync(message.Folder, token);
         await folder.OpenAsync(access, token);
         if (folder.UidValidity != message.Validity)
@@ -714,6 +737,10 @@ internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing
                 location.Folder == folder.FullName && location.Validity == folder.UidValidity)
                 known.TryAdd(location.Uid, id);
         }
+
+        if (known.Count < ids.Count)
+            foreach (var uid in await ResolveMessageUidsAsync(folder, ids.ToHashSet(), token))
+                known[uid] = RegisterMessage(folder, uid);
 
         foreach (var uids in known.Keys.Chunk(25))
         {

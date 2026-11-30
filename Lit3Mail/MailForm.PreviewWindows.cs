@@ -159,12 +159,16 @@ public partial class MailForm
         private readonly CancellationTokenSource lifetime;
         private readonly CancellationToken loadToken;
         private readonly HtmlMailPreview html = new() { Dock = DockStyle.Fill, AccessibleName = "HTML email body" };
-        private readonly RichTextBox body = new()
+        private readonly PaddedMailBody body = new()
         {
             Dock = DockStyle.Fill, ReadOnly = true, BorderStyle = BorderStyle.None,
             DetectUrls = false, Text = "Loading mail...", AccessibleName = "Email body"
         };
-        private readonly Button images = new() { Text = "⚠ Show images", AccessibleName = "Show images", AutoSize = true, Visible = false };
+        private readonly Button images = new()
+        {
+            Text = "⚠ Load remote content", AccessibleName = "Load remote content", AutoSize = true, Visible = false,
+            AccessibleDescription = "Load external images, stylesheets and fonts for this message. This may reveal your IP address and confirm that you opened the email."
+        };
         private readonly FlowLayoutPanel actions = new() { Dock = DockStyle.Top, AutoSize = true, WrapContents = true };
         public Button MoveButton { get; } = new() { Text = "Move...", AutoSize = true };
         private readonly ComboBox attachments = new()
@@ -193,6 +197,9 @@ public partial class MailForm
             lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
             loadToken = lifetime.Token;
             showImages = allowImages;
+            var hints = new ToolTip();
+            hints.SetToolTip(images, images.AccessibleDescription);
+            Disposed += (_, _) => hints.Dispose();
             Text = mail.Subject + " — Lit3Mail";
             ClientSize = new Size(900, 680);
             MinimumSize = new Size(480, 360);
@@ -305,7 +312,7 @@ public partial class MailForm
                         body.Text = MailOperationError(error, "Could not load the message.");
                 }
             };
-            images.Click += async (_, _) => { showImages = true; await DisplayBody(); };
+            images.Click += async (_, _) => { showImages = true; await DisplayBody(preserveDisplay: true); };
             save.Click += async (_, _) => await SaveAttachment(false);
             open.Click += async (_, _) => await SaveAttachment(true);
             saveAll.Click += async (_, _) =>
@@ -466,18 +473,25 @@ public partial class MailForm
                 HandleCreated += (_, _) => ApplyTheme(owner);
         }
 
-        private async Task DisplayBody()
+        private async Task DisplayBody(bool preserveDisplay = false)
         {
             if (content is null || IsDisposed)
                 return;
             int attempt = ++displayAttempt;
-            body.Text = content.PreviewTooLarge ? "This message body is too large to preview." :
+            string fallback = content.PreviewTooLarge ? "This message body is too large to preview." :
                 string.IsNullOrWhiteSpace(content.Body) ? "No message body was available to preview." : content.Body;
             if (string.IsNullOrEmpty(content.Html))
+            {
+                body.Text = fallback;
                 return;
-            bool loaded = await html.DisplayAsync(content, showImages);
+            }
+            if (!preserveDisplay)
+                body.Clear();
+            bool loaded = await html.DisplayAsync(content, showImages, preserveDisplay: preserveDisplay);
             if (IsDisposed || attempt != displayAttempt)
                 return;
+            if (!loaded)
+                body.Text = fallback;
             body.Visible = !loaded;
             images.Visible = !showImages || !loaded;
         }

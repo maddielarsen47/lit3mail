@@ -128,7 +128,8 @@ public partial class MailForm : Form, IMessageFilter
     };
     private readonly Button showImages = new()
     {
-        Text = "⚠ Show images", AccessibleName = "Show images", AutoSize = true,
+        Text = "⚠ Load remote content", AccessibleName = "Load remote content",
+        AccessibleDescription = "Load external images, stylesheets and fonts for this message. This may reveal your IP address and confirm that you opened the email.", AutoSize = true,
         FlatStyle = FlatStyle.Flat, Visible = false
     };
     private readonly Label imageActionSeparator = new()
@@ -216,7 +217,7 @@ public partial class MailForm : Form, IMessageFilter
         AccessibleName = "Message addresses and details", Dock = DockStyle.Top, AutoSize = false,
         Multiline = true, ReadOnly = true, BorderStyle = BorderStyle.None
     };
-    private readonly RichTextBox previewBody = new()
+    private readonly PaddedMailBody previewBody = new()
     {
         Dock = DockStyle.Fill, ReadOnly = true, BorderStyle = BorderStyle.None,
         BackColor = SystemColors.Window, DetectUrls = false
@@ -252,6 +253,9 @@ public partial class MailForm : Form, IMessageFilter
         var subjectFont = new Font("Segoe UI", 18, FontStyle.Bold);
         var refreshFont = new Font("Segoe UI Symbol", 15);
         var hints = new ToolTip(components!);
+        hints.SetToolTip(showImages, showImages.AccessibleDescription);
+        hints.SetToolTip(automaticRemoteContent,
+            "Automatically load external images, stylesheets and fonts. This may reveal your IP address and confirm that you opened an email.");
         selectionPathTip = hints;
         Font = uiFont;
         folderHeading.Font = headingFont;
@@ -281,6 +285,7 @@ public partial class MailForm : Form, IMessageFilter
             flagIconFont.Dispose();
             mailboxLifetime.Cancel();
             mailboxLifetime.Dispose();
+            database?.Dispose();
         };
         Disposed += releaseResources;
 
@@ -380,7 +385,7 @@ public partial class MailForm : Form, IMessageFilter
                 return;
 
             imagePermission = mail.Id;
-            _ = DisplayHtmlBodyAsync(content, previewRequest, showRemoteImages: true);
+            _ = DisplayHtmlBodyAsync(content, previewRequest, showRemoteImages: true, preserveDisplay: true);
             UpdateImagePreview(mail);
         };
         var previewHeader = new TableLayoutPanel
@@ -683,7 +688,8 @@ public partial class MailForm : Form, IMessageFilter
         Shown += (_, _) =>
         {
             UpdateOfflineIndicator();
-            foreach (var account in accounts.Where(account => account.Mailbox is null).ToArray())
+            foreach (var account in accounts.Where(account => !ReleaseUpdate.IsAdministratorUpdate &&
+                account.Mailbox is null && account.ValidateConnection() is null).ToArray())
             {
                 if (IsDisposed || Disposing)
                     return;
@@ -711,7 +717,7 @@ public partial class MailForm : Form, IMessageFilter
             }
             if (!e.Cancel && e.CloseReason == CloseReason.UserClosing)
             {
-                if (!shutdownReady && settingsPage.Visible && pendingUpdate is null && !restartingForUpdateAsAdministrator)
+                if (!shutdownReady && settingsPage.Visible && pendingUpdate is null)
                 {
                     e.Cancel = true;
                     LeaveSettings();
@@ -742,24 +748,13 @@ public partial class MailForm : Form, IMessageFilter
                 return;
             }
 
-            if (!e.Cancel && restartingForUpdateAsAdministrator)
-            {
-                try { ReleaseUpdate.RestartAsAdministrator(); }
-                catch (System.ComponentModel.Win32Exception error) when (error.NativeErrorCode == 1223)
-                {
-                    e.Cancel = true;
-                }
-                catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidOperationException)
-                {
-                    e.Cancel = true;
-                    ThemedPopup.Show(this, $"Could not restart as administrator. {error.Message}", "Updates",
-                        MessageBoxButtons.OK, MessageBoxIcon.Error);
-                }
-            }
-
             if (!e.Cancel && pendingUpdate is { } update)
             {
                 try { update.Start(); }
+                catch (System.ComponentModel.Win32Exception error) when (error.NativeErrorCode == 1223)
+                {
+                    e.Cancel = true; // UAC was declined; keep the mail app open.
+                }
                 catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidOperationException)
                 {
                     e.Cancel = true;
@@ -2199,7 +2194,8 @@ public partial class MailForm : Form, IMessageFilter
         UpdateImagePreview(mail);
     }
 
-    private async Task DisplayHtmlBodyAsync(MailContent content, int request, bool showRemoteImages)
+    private async Task DisplayHtmlBodyAsync(MailContent content, int request, bool showRemoteImages,
+        bool preserveDisplay = false)
     {
         int attempt = ++htmlDisplayAttempt;
         previewRemoteContentFailed = false;
@@ -2230,8 +2226,9 @@ public partial class MailForm : Form, IMessageFilter
             preview.Controls.Add(htmlPreview);
             preview.Controls.SetChildIndex(htmlPreview, preview.Controls.GetChildIndex(previewBody));
         }
-        SetPreviewBody("Loading mail...", italic: true);
-        bool loaded = await htmlPreview.DisplayAsync(content, showRemoteImages);
+        if (!preserveDisplay || !htmlPreview.Visible)
+            SetPreviewBody("Loading mail...", italic: true);
+        bool loaded = await htmlPreview.DisplayAsync(content, showRemoteImages, preserveDisplay: preserveDisplay);
         if (IsDisposed || request != previewRequest || attempt != htmlDisplayAttempt ||
             previewContent is not { Html.Length: > 0 } currentContent)
             return;
@@ -2241,7 +2238,7 @@ public partial class MailForm : Form, IMessageFilter
         else
         {
             SetPreviewBody(string.IsNullOrWhiteSpace(currentContent.Body)
-                ? "The HTML body could not be displayed. Try Show images if the message uses remote content."
+                ? "The HTML body could not be displayed. Try Load remote content if the message uses external resources."
                 : currentContent.Body);
             if (showRemoteImages)
             {

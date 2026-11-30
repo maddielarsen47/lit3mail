@@ -23,14 +23,21 @@ internal sealed class HtmlMailPreview : WebView2
     private int quoteImageBytes;
     private Task? initialization;
     private TaskCompletionSource<bool>? documentReady;
+    private TaskCompletionSource<bool>? documentPrepared;
+    private TaskCompletionSource<bool>? documentPainted;
+    private Panel? loadingCover;
+    private readonly string? customDataFolder;
     private ulong? navigationId;
     private string? navigationTarget;
     private byte[]? navigationDocument;
     private int displayVersion;
     private bool allowRemoteImages;
     private bool allowInlineImages;
-    public HtmlMailPreview()
+    public HtmlMailPreview() : this(null) { }
+
+    internal HtmlMailPreview(string? dataFolder)
     {
+        customDataFolder = dataFolder;
         DefaultBackgroundColor = Color.White;
         memoryTimer.Tick += (_, _) =>
         {
@@ -42,8 +49,36 @@ internal sealed class HtmlMailPreview : WebView2
 
     protected override void OnParentChanged(EventArgs e)
     {
+        loadingCover?.Dispose();
+        loadingCover = null;
         base.OnParentChanged(e);
         AttachMemoryOwner();
+    }
+
+    internal bool IsShowingDocument => Visible && loadingCover is not { Visible: true } && navigationGate.CurrentCount == 1;
+
+    protected override void SetBoundsCore(int x, int y, int width, int height, BoundsSpecified specified)
+    {
+        base.SetBoundsCore(x, y, width, height, specified);
+        if (loadingCover is { IsDisposed: false })
+            loadingCover.Bounds = Bounds;
+    }
+
+    private void CoverInitialRender()
+    {
+        if (Parent is null)
+            return;
+        if (loadingCover is null || loadingCover.IsDisposed)
+        {
+            loadingCover = new Panel { BackColor = DefaultBackgroundColor, Bounds = Bounds, TabStop = false };
+            Parent.Controls.Add(loadingCover);
+        }
+        loadingCover.Bounds = Bounds;
+        loadingCover.Show();
+        loadingCover.BringToFront();
+        // A visible WebView can produce its first frame while its sibling cover
+        // keeps the unpainted browser surface out of view.
+        Show();
     }
 
     protected override void OnVisibleChanged(EventArgs e)
@@ -162,6 +197,9 @@ internal sealed class HtmlMailPreview : WebView2
             quoteImages.Clear();
             inlineResources.Clear();
             documentReady?.TrySetResult(false);
+            documentPrepared?.TrySetResult(false);
+            documentPainted?.TrySetResult(false);
+            loadingCover?.Dispose();
         }
         base.Dispose(disposing);
     }
@@ -192,7 +230,9 @@ internal sealed class HtmlMailPreview : WebView2
         allowRemoteImages && Uri.TryCreate(source, UriKind.Absolute, out var uri) &&
         quoteImages.TryGetValue(uri, out var image) ? image : null;
 
-    public void ClearDisplay()
+    public void ClearDisplay() => ResetDisplay(keepVisible: false);
+
+    private void ResetDisplay(bool keepVisible)
     {
         ++displayVersion;
         previewMenu?.Close();
@@ -201,8 +241,12 @@ internal sealed class HtmlMailPreview : WebView2
         quoteImages.Clear();
         inlineResources.Clear();
         quoteImageBytes = 0;
-        Hide();
+        if (!keepVisible)
+            Hide();
+        loadingCover?.Hide();
         documentReady?.TrySetResult(false);
+        documentPrepared?.TrySetResult(false);
+        documentPainted?.TrySetResult(false);
         try
         {
             CoreWebView2?.Stop();
@@ -213,9 +257,13 @@ internal sealed class HtmlMailPreview : WebView2
         }
     }
 
-    public async Task<bool> DisplayAsync(MailContent content, bool showRemoteImages, bool showInlineImages = false)
+    public async Task<bool> DisplayAsync(MailContent content, bool showRemoteImages, bool showInlineImages = false,
+        bool preserveDisplay = false)
     {
-        ClearDisplay();
+        bool keepVisible = preserveDisplay && Visible && loadingCover is not { Visible: true };
+        ResetDisplay(keepVisible);
+        if (!keepVisible)
+            CoverInitialRender();
         SetMemoryTarget(false);
         int version = displayVersion;
         await navigationGate.WaitAsync();
@@ -242,12 +290,16 @@ internal sealed class HtmlMailPreview : WebView2
                 inlineResources.Add(url, resource);
             navigationDocument = prepared.Document;
             documentReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            documentPrepared = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            documentPainted = new(TaskCreationOptions.RunContinuationsAsynchronously);
             CoreWebView2.Navigate(navigationTarget);
-            bool loaded = await documentReady.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            bool[] readiness = await Task.WhenAll(documentReady.Task, documentPainted.Task).WaitAsync(TimeSpan.FromSeconds(10));
+            bool loaded = readiness.All(value => value);
             if (!loaded || IsDisposed || version != displayVersion)
                 return false;
 
             Show();
+            loadingCover?.Hide();
             showingDocument = true;
             return true;
         }
@@ -261,12 +313,22 @@ internal sealed class HtmlMailPreview : WebView2
         }
         finally
         {
+            documentPrepared?.TrySetResult(false);
+            documentReady?.TrySetResult(false);
+            documentPainted?.TrySetResult(false);
             documentReady = null;
+            documentPrepared = null;
+            documentPainted = null;
             navigationId = null;
             navigationTarget = null;
             navigationDocument = null;
             if (!showingDocument)
             {
+                if (version == displayVersion)
+                {
+                    Hide();
+                    loadingCover?.Hide();
+                }
                 allowRemoteImages = allowInlineImages = false;
                 inlineResources.Clear();
             }
@@ -298,9 +360,11 @@ internal sealed class HtmlMailPreview : WebView2
 
     private async Task InitializeBrowserAsync()
     {
-        string dataPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+        string dataPath = customDataFolder ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "Lit3Mail", "HtmlPreview");
-        var pending = sharedEnvironment ??= CoreWebView2Environment.CreateAsync(userDataFolder: dataPath);
+        var pending = customDataFolder is null
+            ? sharedEnvironment ??= CoreWebView2Environment.CreateAsync(userDataFolder: dataPath)
+            : CoreWebView2Environment.CreateAsync(userDataFolder: dataPath);
         CoreWebView2Environment environment;
         try { environment = await pending; }
         catch
@@ -335,7 +399,12 @@ internal sealed class HtmlMailPreview : WebView2
 
             int version = displayVersion;
             const string menuPrefix = "preview-menu:";
-            if (message == "dismiss-preview-menu")
+            if (message == "preview-painted")
+            {
+                if (e.Source == navigationTarget)
+                    documentPainted?.TrySetResult(true);
+            }
+            else if (message == "dismiss-preview-menu")
                 BeginInvoke(() => previewMenu?.Close());
             else if (message.StartsWith(menuPrefix, StringComparison.Ordinal))
             {
@@ -367,12 +436,22 @@ internal sealed class HtmlMailPreview : WebView2
         };
         core.DOMContentLoaded += async (_, e) =>
         {
-            if (e.NavigationId != navigationId || documentReady is not { } ready)
+            if (e.NavigationId != navigationId || documentReady is not { } ready ||
+                documentPrepared is not { } prepared)
                 return;
 
             try
             {
                 await core.ExecuteScriptAsync("""
+                    // Some email templates explicitly reset all body spacing.
+                    // Restore a small reading inset only when none remains.
+                    const bodyStyle = getComputedStyle(document.body);
+                    if (['Top', 'Right', 'Bottom', 'Left'].every(side =>
+                        parseFloat(bodyStyle['padding' + side]) === 0 &&
+                        parseFloat(bodyStyle['margin' + side]) === 0)) {
+                        document.body.style.setProperty('padding', '16px', 'important');
+                        document.body.style.setProperty('box-sizing', 'border-box', 'important');
+                    }
                     document.addEventListener('keydown', event => {
                         if (event.ctrlKey && !event.altKey && !event.shiftKey &&
                             event.key.toLowerCase() === 'c' && globalThis.lit3mailSelectedImage &&
@@ -401,22 +480,28 @@ internal sealed class HtmlMailPreview : WebView2
                             event.preventDefault();
                         }
                     });
+                    requestAnimationFrame(() => requestAnimationFrame(() => {
+                        chrome.webview.postMessage('preview-painted');
+                    }));
                     """);
+                prepared.TrySetResult(true);
                 if (await HasVisibleBodyAsync())
                     ready.TrySetResult(true);
             }
             catch (Exception error) when (error is InvalidOperationException or System.Runtime.InteropServices.COMException)
             {
+                prepared.TrySetResult(false);
                 ready.TrySetResult(false);
             }
         };
         core.NavigationCompleted += async (_, e) =>
         {
-            if (e.NavigationId != navigationId || documentReady is not { } ready || ready.Task.IsCompleted)
+            if (e.NavigationId != navigationId || documentReady is not { } ready || ready.Task.IsCompleted ||
+                documentPrepared is not { } prepared)
                 return;
             try
             {
-                ready.TrySetResult(e.IsSuccess && await HasVisibleBodyAsync());
+                ready.TrySetResult(e.IsSuccess && await prepared.Task && await HasVisibleBodyAsync());
             }
             catch (Exception error) when (error is InvalidOperationException or System.Runtime.InteropServices.COMException)
             {
@@ -660,7 +745,7 @@ internal sealed class HtmlMailPreview : WebView2
         writer.Write("""
             <!doctype html><html><head><meta charset="utf-8">
             <meta name="referrer" content="no-referrer">
-            <style>html { background-color: white; color: black; color-scheme: light; } body { font-family: 'Segoe UI', sans-serif; overflow-wrap: anywhere; } img { max-width: 100%; }</style>
+            <style>html { background-color: white; color: black; color-scheme: light; } body { font-family: 'Segoe UI', sans-serif; overflow-wrap: anywhere; margin: 0; padding: 16px; box-sizing: border-box; } img { max-width: 100%; }</style>
             """);
         writer.Write("</head>");
 

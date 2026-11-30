@@ -15,6 +15,11 @@ namespace Lit3Mail;
 internal static class ReleaseUpdate
 {
     internal const string AdministratorUpdateArgument = "--install-update-as-administrator";
+    internal static bool IsAdministratorUpdateArgument(string argument) =>
+        argument is AdministratorUpdateArgument or "--run-as-administrator";
+
+    internal static bool IsAdministratorUpdate =>
+        Environment.GetCommandLineArgs().Any(IsAdministratorUpdateArgument);
     private const string Repository = "maddielarsen47/lit3mail";
     private static readonly HttpClient Client = new() { Timeout = TimeSpan.FromMinutes(3) };
 
@@ -91,18 +96,6 @@ internal static class ReleaseUpdate
         }
     }
 
-    public static void RestartAsAdministrator()
-    {
-        var executable = Environment.ProcessPath
-            ?? throw new InvalidOperationException("Could not locate Lit3Mail.exe.");
-        var start = new ProcessStartInfo(executable)
-        {
-            UseShellExecute = true, Verb = "runas", WorkingDirectory = AppContext.BaseDirectory
-        };
-        start.ArgumentList.Add(AdministratorUpdateArgument);
-        using var process = Process.Start(start) ?? throw new InvalidOperationException("Could not start Lit3Mail as administrator.");
-    }
-
     private static void CheckInstallWriteAccess(string install)
     {
         using var probe = File.Create(Path.Combine(install, $".lit3mail-update-{Guid.NewGuid():N}"), 1, FileOptions.DeleteOnClose);
@@ -122,24 +115,29 @@ internal static class ReleaseUpdate
             using var download = CancellationTokenSource.CreateLinkedTokenSource(token);
             download.CancelAfter(TimeSpan.FromMinutes(3));
             string zip = Path.Combine(work, "release.zip");
-            await using (var file = File.Create(zip))
+            // Keep the downloaded archive locked against writes until both its
+            // validation and the installation manifest have been completed.
+            await using var archiveFile = new FileStream(zip, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read);
             {
                 using var response = await Client.GetAsync(release.Download, HttpCompletionOption.ResponseHeadersRead, download.Token);
                 response.EnsureSuccessStatusCode();
-                await response.Content.CopyToAsync(file, download.Token);
+                await response.Content.CopyToAsync(archiveFile, download.Token);
             }
+            await archiveFile.FlushAsync(token);
+            archiveFile.Position = 0;
             if (release.Digest is { Length: > 0 } digest)
             {
-                await using var file = File.OpenRead(zip);
-                string actual = "sha256:" + Convert.ToHexString(await SHA256.HashDataAsync(file, token));
+                string actual = "sha256:" + Convert.ToHexString(await SHA256.HashDataAsync(archiveFile, token));
                 if (!actual.Equals(digest, StringComparison.OrdinalIgnoreCase))
                     throw new InvalidDataException("The downloaded ZIP failed its checksum verification.");
             }
+            archiveFile.Position = 0;
 
             string extracted = Path.Combine(work, "extracted");
-            string source = await Task.Run(() =>
+            var staged = await Task.Run(() =>
             {
-                ZipFile.ExtractToDirectory(zip, extracted);
+                using var archive = new ZipArchive(archiveFile, ZipArchiveMode.Read, leaveOpen: true);
+                archive.ExtractToDirectory(extracted);
                 var candidates = Directory.GetFiles(extracted, "Lit3Mail.exe", SearchOption.AllDirectories);
                 if (candidates.Length != 1)
                     throw new InvalidDataException("The release ZIP must contain one Lit3Mail.exe.");
@@ -151,12 +149,21 @@ internal static class ReleaseUpdate
                     !File.Exists(Path.Combine(root, "Lit3Mail.runtimeconfig.json")) ||
                     !File.Exists(Path.Combine(root, "Lit3Mail.deps.json")))
                     throw new InvalidDataException("The ZIP does not contain the expected Lit3Mail version and architecture.");
-                return root;
+                var entries = archive.Entries.Where(entry => entry.Name.Length > 0).ToDictionary(
+                    entry => Path.GetFullPath(Path.Combine(extracted, entry.FullName)), StringComparer.OrdinalIgnoreCase);
+                var files = Directory.GetFiles(root, "*", SearchOption.AllDirectories).Select(file =>
+                {
+                    // Hash the locked, verified archive entry, not mutable staging files.
+                    using var content = entries[Path.GetFullPath(file)].Open();
+                    return new UpdateFile(Path.GetRelativePath(root, file), Convert.ToHexString(SHA256.HashData(content)));
+                }).ToArray();
+                return (Source: root, Files: files);
             }, token);
 
-            // Check write access while Lit3Mail can still report an error and stay open.
-            CheckInstallWriteAccess(install);
-            return new(work, source, install, executable);
+            // Detect unexpected access errors before the app closes. Normal
+            // permission restrictions will be handled by the elevated installer.
+            _ = RequiresAdministrator();
+            return new(work, staged.Source, install, executable, staged.Files);
         }
         catch
         {
@@ -179,41 +186,100 @@ internal static class ReleaseUpdate
         catch (UnauthorizedAccessException) { }
     }
 
-    internal sealed record StagedRelease(string Work, string Source, string Install, string Executable) : IDisposable
+    internal sealed record UpdateFile(string Name, string Hash);
+
+    internal sealed record StagedRelease(string Work, string Source, string Install, string Executable,
+        IReadOnlyList<UpdateFile> Files) : IDisposable
     {
         public void Dispose() => DeleteStaging(Work);
 
         public void Start()
         {
-            string powershell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
-            var info = new ProcessStartInfo(powershell) { UseShellExecute = false, CreateNoWindow = true, WorkingDirectory = Path.GetTempPath() };
-            foreach (string option in new[] { "-NoProfile", "-NonInteractive", "-EncodedCommand",
-                Convert.ToBase64String(Encoding.Unicode.GetBytes(InstallScript)) })
-                info.ArgumentList.Add(option);
-            info.Environment["LIT3MAIL_UPDATE_WORK"] = Work;
-            info.Environment["LIT3MAIL_UPDATE_SOURCE"] = Source;
-            info.Environment["LIT3MAIL_UPDATE_INSTALL"] = Install;
-            info.Environment["LIT3MAIL_UPDATE_EXE"] = Executable;
-            info.Environment["LIT3MAIL_UPDATE_PID"] = Environment.ProcessId.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            using var process = Process.Start(info) ?? throw new InvalidOperationException("Could not start the updater.");
+            bool elevate = RequiresAdministrator();
+            using var installer = Process.Start(CreateInstallerStartInfo(Environment.ProcessId, elevate))
+                ?? throw new InvalidOperationException("Could not start the updater.");
+            // This helper inherits the mail app's original token, never the
+            // elevated installer's token. It alone restarts the updated app.
+            using var restart = Process.Start(CreateRestartStartInfo(installer.Id))
+                ?? throw new InvalidOperationException("Could not start the update restart helper.");
         }
+
+        private string ScriptValues(int appId) =>
+                $"$work = {QuotePowerShell(Work)}\n$source = {QuotePowerShell(Source)}\n" +
+                $"$install = {QuotePowerShell(Install)}\n$exe = {QuotePowerShell(Executable)}\n" +
+                $"$appId = {appId}\n";
+
+        internal ProcessStartInfo CreateInstallerStartInfo(int appId, bool elevate)
+        {
+            // Bind the installation to the files verified by this process. Hash
+            // the copied temporary file before replacing any privileged target.
+            byte[] manifest = JsonSerializer.SerializeToUtf8Bytes(Files);
+            string manifestPath = Path.Combine(Work, "manifest.json");
+            File.WriteAllBytes(manifestPath, manifest);
+            string manifestHash = Convert.ToBase64String(SHA256.HashData(manifest));
+            string script = ScriptValues(appId) + $"$manifestPath = {QuotePowerShell(manifestPath)}\n" +
+                $"$manifestHash = '{manifestHash}'\n" + InstallScript;
+            return ScriptStartInfo(PowerShellPath, script, elevate);
+        }
+
+        internal ProcessStartInfo CreateRestartStartInfo(int installerId) =>
+            ScriptStartInfo(PowerShellPath, ScriptValues(Environment.ProcessId) + $"$installerId = {installerId}\n" +
+                RestartScript, elevate: false);
     }
+
+    private static string PowerShellPath => Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+
+    internal static string QuotePowerShell(string value) => "'" + value.Replace("'", "''") + "'";
+
+    private static ProcessStartInfo ScriptStartInfo(string powershell, string script, bool elevate)
+    {
+        var info = new ProcessStartInfo(powershell)
+        {
+            UseShellExecute = elevate, Verb = elevate ? "runas" : "",
+            CreateNoWindow = true, WindowStyle = ProcessWindowStyle.Hidden, WorkingDirectory = Path.GetTempPath()
+        };
+        foreach (string option in new[] { "-NoProfile", "-NonInteractive", "-EncodedCommand",
+            Convert.ToBase64String(Encoding.Unicode.GetBytes(script)) })
+            info.ArgumentList.Add(option);
+        return info;
+    }
+
+    private const string RestartScript = """
+        $ErrorActionPreference = 'Stop'
+        $installer = Get-Process -Id $installerId -ErrorAction SilentlyContinue
+        if ($installer) { $installer.WaitForExit() }
+        if ([IO.File]::Exists((Join-Path $work 'installed'))) {
+            try {
+                Start-Process -FilePath $exe -WorkingDirectory $install
+                Set-Location -LiteralPath ([IO.Path]::GetTempPath())
+                [IO.Directory]::Delete($work, $true)
+            }
+            catch {
+                Add-Type -AssemblyName System.Windows.Forms
+                [Windows.Forms.MessageBox]::Show("The update was installed, but Lit3Mail could not restart. Open it normally from its installation folder.`n$($_.Exception.Message)", 'Lit3Mail', 'OK', 'Warning') > $null
+            }
+        }
+        """;
 
     private const string InstallScript = """
         $ErrorActionPreference = 'Stop'
-        $work = $env:LIT3MAIL_UPDATE_WORK
-        $source = $env:LIT3MAIL_UPDATE_SOURCE
-        $install = $env:LIT3MAIL_UPDATE_INSTALL
-        $exe = $env:LIT3MAIL_UPDATE_EXE
         $backup = Join-Path $work 'backup'
         $changed = [Collections.Generic.List[object]]::new()
 
         try {
-            $app = Get-Process -Id ([int]$env:LIT3MAIL_UPDATE_PID) -ErrorAction SilentlyContinue
+            $manifestBytes = [IO.File]::ReadAllBytes($manifestPath)
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try {
+                if ([Convert]::ToBase64String($sha.ComputeHash($manifestBytes)) -ne $manifestHash) {
+                    throw 'The update manifest changed.'
+                }
+            } finally { $sha.Dispose() }
+            $files = [Text.Encoding]::UTF8.GetString($manifestBytes) | ConvertFrom-Json
+            $app = Get-Process -Id $appId -ErrorAction SilentlyContinue
             if ($app -and !$app.WaitForExit(60000)) { throw 'Lit3Mail did not exit.' }
 
-            foreach ($file in Get-ChildItem -LiteralPath $source -File -Recurse -Force) {
-                $relative = $file.FullName.Substring($source.Length + 1)
+            foreach ($file in $files) {
+                $relative = $file.Name
                 $target = Join-Path $install $relative
                 $saved = Join-Path $backup $relative
                 for ($path = $target; $path -and $path.Length -ge $install.TrimEnd('\').Length; $path = [IO.Path]::GetDirectoryName($path)) {
@@ -230,16 +296,21 @@ internal static class ReleaseUpdate
                 [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target)) > $null
                 $temporary = "$target.lit3mail-$([Guid]::NewGuid().ToString('N')).tmp"
                 try {
-                    [IO.File]::Copy($file.FullName, $temporary)
+                    [IO.File]::Copy((Join-Path $source $relative), $temporary)
+                    $hashStream = [IO.File]::OpenRead($temporary)
+                    $sha = [Security.Cryptography.SHA256]::Create()
+                    try { $actualHash = [BitConverter]::ToString($sha.ComputeHash($hashStream)).Replace('-', '') }
+                    finally { $sha.Dispose(); $hashStream.Dispose() }
+                    if ($actualHash -ne $file.Hash) {
+                        throw "The staged update file changed: $relative"
+                    }
                     if ($original) { [IO.File]::Replace($temporary, $target, [NullString]::Value) }
                     else { [IO.File]::Move($temporary, $target) }
                     $changed.Add(@{ Target = $target; Backup = $saved; Original = $original })
                 }
                 finally { [IO.File]::Delete($temporary) }
             }
-            Start-Process -FilePath $exe -WorkingDirectory $install
-            Set-Location -LiteralPath ([IO.Path]::GetTempPath())
-            try { [IO.Directory]::Delete($work, $true) } catch { }
+            [IO.File]::WriteAllText((Join-Path $work 'installed'), 'OK')
         }
         catch {
             $message = $_.Exception.Message

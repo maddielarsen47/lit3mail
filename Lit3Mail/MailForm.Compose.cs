@@ -46,17 +46,19 @@ public partial class MailForm
     private readonly RowStyle composeQuoteRow = new(SizeType.Absolute, 0);
     private readonly Label composeQuoteLabel = new() { Text = "Quote", AutoSize = true, Visible = false };
     private readonly List<Button> composeActionCopies = [];
-    private readonly TextBox composeQuoteFallback = new()
+    private readonly PaddedMailBody composeQuoteFallback = new()
     {
-        Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Vertical,
+        Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = RichTextBoxScrollBars.Vertical, DetectUrls = false,
         AccessibleName = "Original message"
     };
     private readonly Button showComposeQuoteImages = new()
     {
-        Text = "⚠ Show images", AccessibleName = "Show images in quoted message", AutoSize = true,
-        Margin = new Padding(0, 3, 3, 3), FlatStyle = FlatStyle.Flat, Visible = false
+        Text = "⚠ Load remote content", AccessibleName = "Load remote content in quoted message",
+        AccessibleDescription = "Load external images, stylesheets and fonts in the quoted message. This may reveal your IP address and confirm that you opened the email.", AutoSize = true,
+        Margin = new Padding(0, 3, 3, 9), FlatStyle = FlatStyle.Flat, Visible = false
     };
     private HtmlMailPreview? composeQuotePreview;
+    private (MailContent Content, bool Remote, bool Inline)? renderedComposeQuote;
     private int composeQuoteDisplayAttempt;
     private Form? composeWindow;
     internal Form ComposeDialogOwner => composeWindow is { Visible: true, WindowState: not FormWindowState.Minimized } window
@@ -109,6 +111,7 @@ public partial class MailForm
 
     private void InitializeCompose(Font headingFont, ToolTip hints)
     {
+        hints.SetToolTip(showComposeQuoteImages, showComposeQuoteImages.AccessibleDescription);
         InitializeComposePage(headingFont, hints);
         Controls.Add(composePage);
 
@@ -313,6 +316,7 @@ public partial class MailForm
         composePage.Hide();
         DisposeComposeWindow();
         composeQuotePreview?.ClearDisplay();
+        renderedComposeQuote = null;
         composeQuoteFallback.Clear();
         SetComposeQuoteVisible(false);
         composeSession.HtmlQuote = null;
@@ -1178,7 +1182,7 @@ public partial class MailForm
                 showComposeQuoteImages.Click += (_, _) =>
                 {
                     composeSession.ShowQuoteImages = true;
-                    DisplayComposeQuote();
+                    DisplayComposeQuote(preserveDisplay: true);
                 };
                 fields.RowStyles.Add(composeQuoteRow);
                 composeQuoteLabel.Margin = label.Margin;
@@ -1340,7 +1344,7 @@ public partial class MailForm
         composeQuoteLabel.Visible = composeQuoteHost.Visible = visible;
     }
 
-    private void DisplayComposeQuote()
+    private void DisplayComposeQuote(bool preserveDisplay = false)
     {
         if (composeSession.HtmlQuote is not { } quote)
         {
@@ -1349,13 +1353,31 @@ public partial class MailForm
         }
 
         int attempt = ++composeQuoteDisplayAttempt;
-        SetComposeQuoteVisible(true);
         var source = composeSession.QuoteImageSource;
         bool showImages = ShowComposeQuoteImages;
-        showComposeQuoteImages.Visible = !showImages && source is not null;
+        bool keepPreview = preserveDisplay && composeQuotePreview is { IsShowingDocument: true };
+        if (!keepPreview)
+            showComposeQuoteImages.Visible = !showImages && source is not null;
         var displayQuote = BuildComposeQuote(quote, source, showImages, allowRemoteContent: true);
-        composeQuoteFallback.Text = quote.Body;
-        composeQuoteFallback.Show();
+        var quotedContent = new MailContent(displayQuote.Body, Html: displayQuote.HtmlForPreview(), InlineImages: displayQuote.Images);
+        bool showInline = source is null || showImages;
+        if (!preserveDisplay && composeQuotePreview is { IsShowingDocument: true } &&
+            renderedComposeQuote is { } rendered && rendered.Remote == showImages && rendered.Inline == showInline &&
+            rendered.Content.Html == quotedContent.Html &&
+            (rendered.Content.InlineImages ?? []).SequenceEqual(quotedContent.InlineImages ?? []))
+        {
+            SetComposeQuoteVisible(true);
+            return;
+        }
+        if (!keepPreview)
+        {
+            composeQuotePreview?.ClearDisplay();
+            // Avoid briefly painting the plain-text quote in a different layout
+            // before the HTML preview is ready. Keep it available on failure.
+            composeQuoteFallback.Clear();
+            composeQuoteFallback.Show();
+        }
+        SetComposeQuoteVisible(true);
         if (composeQuotePreview is null)
         {
             composeQuotePreview = new HtmlMailPreview
@@ -1369,15 +1391,23 @@ public partial class MailForm
 
         async Task ShowQuoteAsync()
         {
-            var quotedContent = new MailContent(displayQuote.Body, Html: displayQuote.HtmlForPreview(), InlineImages: displayQuote.Images);
             bool loaded = await composeQuotePreview.DisplayAsync(quotedContent, showRemoteImages: showImages,
-                showInlineImages: source is null || showImages);
+                showInlineImages: showInline, preserveDisplay: keepPreview);
             if (attempt != composeQuoteDisplayAttempt || !ReferenceEquals(composeSession.HtmlQuote, quote) || !composePage.Visible)
                 return;
             if (loaded)
+            {
+                renderedComposeQuote = (quotedContent, showImages, showInline);
                 composeQuoteFallback.Hide();
-            else if (showImages)
-                showComposeQuoteImages.Show();
+                showComposeQuoteImages.Visible = !showImages && source is not null;
+            }
+            else
+            {
+                composeQuoteFallback.Text = quote.Body;
+                composeQuoteFallback.Show();
+                if (showImages)
+                    showComposeQuoteImages.Show();
+            }
         }
     }
 

@@ -8,6 +8,7 @@ namespace Lit3Mail;
 internal sealed record SavedSignIn(
     string ConnectionKey, string IncomingPassword, string OutgoingPassword)
 {
+    internal bool UsesSamePassword => IncomingPassword == OutgoingPassword;
     public override string ToString() => "Lit3Mail sign-in";
 }
 

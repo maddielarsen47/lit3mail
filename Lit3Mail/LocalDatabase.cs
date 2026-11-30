@@ -29,8 +29,45 @@ internal sealed record LocalDraftEntry(Guid Id, string Subject, string Sender, D
         $"{(string.IsNullOrWhiteSpace(Subject) ? "(No subject)" : Subject)} · {Sender} · {Updated.LocalDateTime:g}";
 }
 
-internal sealed class LocalDatabase(string path)
+internal sealed class LocalDatabase(string path) : IDisposable
 {
+    private readonly object leaseGate = new();
+    private FileStream? lease;
+    private bool disposed;
+
+    internal void EnsureLease()
+    {
+        lock (leaseGate)
+        {
+            ObjectDisposedException.ThrowIf(disposed, this);
+            if (lease is not null)
+                return;
+            Directory.CreateDirectory(DataFolder);
+            try
+            {
+                // Keep this handle for the entire app session, including the gap
+                // between closing SQLite and renaming/recreating the database.
+                lease = new FileStream(path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+            }
+            catch (IOException error)
+            {
+                throw new IOException("The local database is in use or cannot be locked. Close other Lit3Mail windows using this data folder and try again.", error);
+            }
+        }
+    }
+
+    public void Dispose()
+    {
+        lock (leaseGate)
+        {
+            if (disposed)
+                return;
+            disposed = true;
+            SqliteConnection.ClearAllPools();
+            lease?.Dispose();
+            lease = null;
+        }
+    }
     internal const int FolderCacheLimit = 1000;
     private const int MaxCachedBodyPartBytes = 4 * 1024 * 1024;
     private const int MaxOpenedPreviewCacheBytes = 128 * 1024 * 1024;
@@ -78,6 +115,7 @@ internal sealed class LocalDatabase(string path)
     public static LocalDatabase ForCurrentUser()
     {
         var current = new LocalDatabase(Path.Combine(ReadFolder(FolderSetting) ?? DefaultFolder, DatabaseName));
+        LocalDatabase? selected = null;
         try
         {
             var pending = ReadFolder(PendingFolderSetting);
@@ -87,14 +125,16 @@ internal sealed class LocalDatabase(string path)
             if (!Path.IsPathFullyQualified(pending))
                 throw new IOException("The pending data folder is not an absolute path.");
 
-            var selected = new LocalDatabase(Path.Combine(pending, DatabaseName));
+            selected = new LocalDatabase(Path.Combine(pending, DatabaseName));
             selected.LoadAccounts();
             File.Move(PendingFolderSetting, FolderSetting, overwrite: true);
+            current.Dispose();
             return selected;
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or SqliteException
             or InvalidOperationException or FormatException or ArgumentException)
         {
+            selected?.Dispose();
             ThemedPopup.Show($"Could not open the selected local data folder. Lit3Mail will use {current.DataFolder} and retry next time it opens.\n\n{error.Message}",
                 "Lit3Mail", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return current;
@@ -129,6 +169,76 @@ internal sealed class LocalDatabase(string path)
         File.Exists(setting) ? File.ReadAllText(setting) : null;
 
     public IReadOnlyList<AccountSettings> LoadAccounts()
+    {
+        EnsureLease();
+        try { return LoadAccountsCore(); }
+        catch (NewerDatabaseException error)
+        {
+            if (ThemedPopup.Show(null,
+                    $"This database uses schema version {error.Version}, but this version of Lit3Mail supports up to {SchemaVersion}.\n\n" +
+                    $"Start with a new database? The existing database at {path} will be renamed to .bak " +
+                    "(with an incrementing number if needed). Your existing accounts, settings, drafts and cached mail will remain in that backup. " +
+                    "You will need to set up your accounts again. Mail on your server is kept.",
+                    "Newer Lit3Mail database", MessageBoxButtons.YesNo, MessageBoxIcon.Warning,
+                    MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+                throw;
+
+            BackUpDatabase();
+            return LoadAccountsCore();
+        }
+    }
+
+    private sealed class NewerDatabaseException(long version)
+        : InvalidOperationException("This database was created by a newer version of Lit3Mail.")
+    {
+        public long Version { get; } = version;
+    }
+
+    internal string BackUpDatabase()
+    {
+        EnsureLease();
+        // Fold committed WAL data into the database before renaming it. Do not
+        // continue if another connection prevents a complete checkpoint.
+        SqliteConnection.ClearAllPools();
+        using (var connection = new SqliteConnection(new SqliteConnectionStringBuilder
+        {
+            DataSource = path, Mode = SqliteOpenMode.ReadWrite, Pooling = false, DefaultTimeout = 3
+        }.ToString()))
+        {
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "PRAGMA wal_checkpoint(TRUNCATE)";
+            using var reader = command.ExecuteReader();
+            if (!reader.Read() || reader.GetInt64(0) != 0)
+                throw new IOException("The database is in use. Close other Lit3Mail windows and try again.");
+        }
+
+        string backup = path + ".bak";
+        for (int number = 1; new[] { "", "-wal", "-shm", "-journal" }.Any(suffix =>
+                 File.Exists(backup + suffix) || Directory.Exists(backup + suffix)); number++)
+            backup = path + ".bak." + number;
+
+        var moved = new List<string>();
+        try
+        {
+            foreach (string suffix in new[] { "", "-wal", "-shm", "-journal" })
+            {
+                if (!File.Exists(path + suffix))
+                    continue;
+                File.Move(path + suffix, backup + suffix);
+                moved.Add(suffix);
+            }
+        }
+        catch
+        {
+            foreach (string suffix in moved.AsEnumerable().Reverse())
+                File.Move(backup + suffix, path + suffix);
+            throw;
+        }
+        return backup;
+    }
+
+    private IReadOnlyList<AccountSettings> LoadAccountsCore()
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         using var connection = Open();
@@ -179,7 +289,7 @@ internal sealed class LocalDatabase(string path)
             command.Parameters.Clear();
         }
         else if (version > SchemaVersion)
-            throw new InvalidOperationException("This database was created by a newer version of Lit3Mail.");
+            throw new NewerDatabaseException(version);
 
         if (version < 3)
         {
@@ -1184,6 +1294,7 @@ internal sealed class LocalDatabase(string path)
 
     private SqliteConnection Open()
     {
+        EnsureLease();
         var connection = new SqliteConnection(new SqliteConnectionStringBuilder
         {
             DataSource = path, DefaultTimeout = 3, ForeignKeys = true
