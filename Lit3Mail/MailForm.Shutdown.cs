@@ -12,18 +12,23 @@ public partial class MailForm
     private static readonly TimeSpan ShutdownTimeout = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan ShutdownCancellationGrace = TimeSpan.FromSeconds(2);
 
-    private bool HasPendingShutdownWork => composeSession.OperationPending || updatingMessageFolders ||
+    private bool HasPendingShutdownWork => composeSession.OperationPending || sendingSessions.Count > 0 || updatingMessageFolders ||
         !messageFolderChange.IsCompleted || !exportCompletion.IsCompleted || flagUpdates.Count > 0 ||
         !responseFlagCompletion.IsCompleted || stagingUpdate;
 
     private async Task FinishBackgroundShutdownAsync()
     {
         backgroundShutdown = true;
+        // Leave the original close message before entering COM cleanup or closing again.
+        await Task.Yield();
         // Keep the form and message loop alive for existing async continuations, but remove all windows.
         Hide();
         ShowInTaskbar = false;
         composeWindow?.Hide();
-        foreach (var timer in components.Components.OfType<System.Windows.Forms.Timer>())
+        ClosePreviewWindows();
+        var runningTimers = components.Components.OfType<System.Windows.Forms.Timer>()
+            .Where(timer => timer.Enabled).ToArray();
+        foreach (var timer in runningTimers)
             timer.Stop();
         folderLoad?.Cancel();
         previewLoad?.Cancel();
@@ -48,15 +53,31 @@ public partial class MailForm
         if (IsDisposed)
             return;
 
+        if (failedSends.Count > 0)
+        {
+            backgroundShutdown = false;
+            ShowInTaskbar = true;
+            Show();
+            foreach (var timer in runningTimers)
+                timer.Start();
+            ReopenFailedCompose();
+            return;
+        }
+        await AccessibilityShutdown.DisconnectAsync();
+        if (IsDisposed)
+            return;
         shutdownReady = true;
         Close();
         // An updater launch can still fail or be declined after the drain has finished.
         if (!IsDisposed)
         {
+            AccessibilityShutdown.Restore();
             backgroundShutdown = false;
             shutdownReady = false;
             ShowInTaskbar = true;
             Show();
+            foreach (var timer in runningTimers)
+                timer.Start();
         }
     }
 }

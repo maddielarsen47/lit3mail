@@ -268,9 +268,10 @@ public partial class MailForm
             pending.OriginalCount = pendingCount;
             counts = new Dictionary<string, FolderCount>(counts) { [pendingFolder] = pendingCount with { Unread = 0 } };
         }
-        var arrivals = counts.Where(pair => pair.Value.HasCounts &&
-            (!account.Counts.TryGetValue(pair.Key, out var previous) ||
-                pair.Value.Total > previous.Total || pair.Value.Unread > previous.Unread))
+        var changedFolders = counts.Where(pair => pair.Value.HasCounts &&
+            (!account.Counts.TryGetValue(pair.Key, out var previous) || !previous.HasCounts ||
+                pair.Value.Total != previous.Total || pair.Value.Unread != previous.Unread ||
+                NeedsFolderListRetry(account, pair.Key)))
             .Select(pair => pair.Key).ToArray();
         bool labelsChanged = !LabelFolders(account.Counts).Select(item => item.Key)
             .SequenceEqual(LabelFolders(counts).Select(item => item.Key));
@@ -285,8 +286,8 @@ public partial class MailForm
                 RebuildFolders(selection?.Account, selection?.Folder, preserveMessageList: true);
         }
         folders.Invalidate();
-        foreach (string folder in arrivals)
-            QueueArrivalCache(account, folder);
+        foreach (string folder in changedFolders)
+            QueueFolderListRefresh(account, folder);
     }
 
     private async Task RefreshOtherGmailFoldersAsync(MailAccount? selected)
@@ -565,7 +566,7 @@ public partial class MailForm
     {
         if (database is not { } store || clearingLocalData)
             return;
-        if (composeSession.OperationPending || updatingMessageFolders || exportCancellation is not null || checkingForUpdate)
+        if (composeSession.OperationPending || sendingSessions.Count > 0 || updatingMessageFolders || exportCancellation is not null || checkingForUpdate)
         {
             ThemedPopup.Show(this, "Wait for sending, saving, moving, exporting, or updating to finish before clearing local data.",
                 "Clear local data");

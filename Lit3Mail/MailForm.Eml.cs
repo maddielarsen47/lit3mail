@@ -13,8 +13,12 @@ public partial class MailForm
 
     private void UpdateMessageSelectionCount()
     {
-        bool filePreview = openedEml is not null && messages.SelectedRows.Count == 0;
-        messageSelectionCount.Text = filePreview ? openedEmlPath : $"{messages.SelectedRows.Count:N0} selected";
+        if (rebuildingRows)
+            return;
+        int selectedCount = messages.SelectedRows.Count;
+        popOutPreview.Enabled = openedEml is not null || selectionMade && selectedCount == 1;
+        bool filePreview = openedEml is not null && selectedCount == 0;
+        messageSelectionCount.Text = filePreview ? openedEmlPath : $"{selectedCount:N0} selected";
         selectionPathTip?.SetToolTip(messageSelectionCount, filePreview ? openedEmlPath : null);
     }
 

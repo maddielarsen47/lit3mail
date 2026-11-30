@@ -164,8 +164,6 @@ public partial class MailForm
                 account.ConnectionFailed = false;
                 UpdateOfflineIndicator();
                 SetFolderCount(account, "Inbox", Math.Clamp(count.Unread + PendingUnreadDelta(account, "Inbox"), 0, count.Total), count.Total);
-                if (previous is null || count.Total > previous.Total || count.Unread > previous.Unread)
-                    QueueArrivalCache(account);
             }
         }
         catch (Exception)

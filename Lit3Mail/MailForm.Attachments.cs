@@ -391,30 +391,10 @@ public partial class MailForm
             return;
 
         openAttachment.Enabled = saveAttachment.Enabled = saveAllAttachments.Enabled = false;
-        var failed = new List<string>();
         var token = mailboxLifetime.Token;
         try
         {
-            foreach (var attachment in attachments)
-            {
-                token.ThrowIfCancellationRequested();
-                try
-                {
-                    string name = SafeAttachmentName(attachment.FileName);
-                    string target = Path.Combine(picker.SelectedPath, name);
-                    string stem = Path.GetFileNameWithoutExtension(name);
-                    string extension = Path.GetExtension(name);
-                    for (int suffix = 2; File.Exists(target) || Directory.Exists(target); suffix++)
-                        target = Path.Combine(picker.SelectedPath, $"{stem} ({suffix}){extension}");
-
-                    await DownloadAttachmentToFileAsync(mailbox, message.Id, attachment.PartId, target,
-                        requireInternetZone: false, token, overwrite: false);
-                }
-                catch (Exception error) when (error is not OperationCanceledException)
-                {
-                    failed.Add(attachment.FileName);
-                }
-            }
+            var failed = await SaveAttachmentsToFolderAsync(mailbox, message.Id, attachments, picker.SelectedPath, token);
 
             if (failed.Count > 0 && !IsDisposed)
                 ThemedPopup.Show(this, $"Could not save {string.Join(", ", failed)}.", Text);
@@ -425,6 +405,31 @@ public partial class MailForm
             if (!IsDisposed)
                 openAttachment.Enabled = saveAttachment.Enabled = saveAllAttachments.Enabled = true;
         }
+    }
+
+    private static async Task<List<string>> SaveAttachmentsToFolderAsync(IMailbox mailbox, Guid messageId,
+        IEnumerable<MailAttachmentInfo> attachments, string directory, CancellationToken token)
+    {
+        var failed = new List<string>();
+        foreach (var attachment in attachments)
+        {
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                string name = SafeAttachmentName(attachment.FileName);
+                string target = Path.Combine(directory, name);
+                for (int suffix = 2; File.Exists(target) || Directory.Exists(target); suffix++)
+                    target = Path.Combine(directory,
+                        $"{Path.GetFileNameWithoutExtension(name)} ({suffix}){Path.GetExtension(name)}");
+                await DownloadAttachmentToFileAsync(mailbox, messageId, attachment.PartId, target,
+                    requireInternetZone: false, token, overwrite: false);
+            }
+            catch (Exception error) when (error is not OperationCanceledException)
+            {
+                failed.Add(attachment.FileName);
+            }
+        }
+        return failed;
     }
 
     internal static string SafeAttachmentName(string original)

@@ -51,6 +51,8 @@ Lit3Mail. Use that App Password in both password fields. New accounts default to
   in Gmail's Labels settings. [Show or hide Gmail labels over IMAP](https://support.microsoft.com/en-us/outlook/how-to-show-or-hide-folders-for-imap-in-google-settings).
 - Use **Ctrl** to select individual messages or **Shift** to select a range.
   Drag the selection onto another folder in the same account to move it.
+- Double-click an email, or use the pop-out icon beside the preview height arrow,
+  to open it in a separate preview window. You can keep multiple emails open.
 - **Del** asks for confirmation before moving messages to Trash or permanently
   deleting them from Trash. Once confirmed, messages disappear from the list
   immediately and return if the server operation fails.

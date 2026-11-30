@@ -68,10 +68,11 @@ public partial class MailForm
             ThemedPopup.Show(this, "There are no drafts saved on this computer.", Text);
             return null;
         }
-        list.SelectedIndexChanged += (_, _) => open.Enabled = delete.Enabled = list.SelectedItem is LocalDraftEntry;
+        list.SelectedIndexChanged += (_, _) => open.Enabled = delete.Enabled =
+            list.SelectedItem is LocalDraftEntry entry && !sendingSessions.Any(session => session.EditingLocalDraft == entry.Id);
         list.DoubleClick += (_, _) =>
         {
-            if (list.SelectedItem is LocalDraftEntry)
+            if (open.Enabled && list.SelectedItem is LocalDraftEntry)
                 picker.DialogResult = DialogResult.OK;
         };
         delete.Click += async (_, _) =>

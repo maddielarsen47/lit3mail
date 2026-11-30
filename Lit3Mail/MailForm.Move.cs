@@ -57,6 +57,57 @@ public partial class MailForm
         }
     }
 
+    // WinForms' default accessible names find each row's visible position by
+    // walking the collection. Accessibility clients query every cell at startup.
+    private sealed class MessageRow : DataGridViewRow
+    {
+        protected override AccessibleObject CreateAccessibilityInstance() => new RowAccessibility(this);
+        private sealed class RowAccessibility(MessageRow row) : DataGridViewRowAccessibleObject(row)
+        {
+            [System.Diagnostics.CodeAnalysis.AllowNull]
+            public override string Name { get => row.Tag is MailSummary mail ? mail.Subject : "Email"; set { } }
+
+            public override AccessibleObject? Navigate(AccessibleNavigation direction)
+            {
+                var grid = row.DataGridView;
+                if (grid is null || row.Index < 0)
+                    return null;
+                // Navigate by row index rather than repeatedly converting between
+                // visible and physical indices for every accessibility query.
+                if (direction is AccessibleNavigation.Down or AccessibleNavigation.Next)
+                {
+                    int next = grid.Rows.GetNextRow(row.Index, DataGridViewElementStates.Visible);
+                    return next >= 0 ? grid.Rows[next].AccessibilityObject : null;
+                }
+                if (direction is AccessibleNavigation.Up or AccessibleNavigation.Previous)
+                {
+                    int previous = grid.Rows.GetPreviousRow(row.Index, DataGridViewElementStates.Visible);
+                    return previous >= 0 ? grid.Rows[previous].AccessibilityObject :
+                        grid.ColumnHeadersVisible ? grid.AccessibilityObject.GetChild(0) : null;
+                }
+                return base.Navigate(direction);
+            }
+        }
+    }
+
+    private sealed class MessageTextCell : DataGridViewTextBoxCell
+    {
+        protected override AccessibleObject CreateAccessibilityInstance() => new CellAccessibility(this);
+        private sealed class CellAccessibility(MessageTextCell cell) : DataGridViewTextBoxCellAccessibleObject(cell)
+        {
+            public override string? Name { get => cell.OwningColumn?.HeaderText ?? "Email detail"; set { } }
+        }
+    }
+
+    private sealed class MessageFlagCell : DataGridViewCheckBoxCell
+    {
+        protected override AccessibleObject CreateAccessibilityInstance() => new CellAccessibility(this);
+        private sealed class CellAccessibility(MessageFlagCell cell) : DataGridViewCheckBoxCellAccessibleObject(cell)
+        {
+            public override string? Name { get => cell.OwningColumn?.Name ?? "Message flag"; set { } }
+        }
+    }
+
     private void InitializeMessageMove()
     {
         folders.AllowDrop = true;
@@ -157,7 +208,7 @@ public partial class MailForm
         folders.Invalidate();
     }
 
-    private void ShowMoveMenu(ContextMenuStrip menu)
+    private void ShowMoveMenu(ContextMenuStrip menu, Control? anchor = null)
     {
         if (SelectedFolder is not { } source || SelectedMessage is null)
             return;
@@ -181,7 +232,8 @@ public partial class MailForm
         if (menu.Items.Count > 0)
         {
             menu.Renderer = exportMenu.Renderer;
-            menu.Show(moveMail, new Point(0, moveMail.Height));
+            var target = anchor ?? moveMail;
+            menu.Show(target, new Point(0, target.Height));
         }
     }
 
@@ -314,6 +366,7 @@ public partial class MailForm
             }
             ClearPendingIds();
             completion.TrySetResult();
+            ResumeBackgroundCache();
             if (destination is not null)
             {
                 ShowMoveStatus(completedStatus);

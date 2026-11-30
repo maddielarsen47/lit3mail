@@ -12,6 +12,12 @@ internal sealed class HtmlMailPreview : WebView2
     private const string PreviewHost = "lit3mail-preview.invalid";
     private const int MaxQuoteImageBytes = 32 * 1024 * 1024;
     private readonly SemaphoreSlim navigationGate = new(1);
+    private static Task<CoreWebView2Environment>? sharedEnvironment;
+    private readonly System.Windows.Forms.Timer memoryTimer = new() { Interval = 60_000 };
+    private Form? memoryOwner;
+    private bool lowMemoryRequested;
+    private bool memoryTargetQueued;
+    private bool? appliedMemoryTarget;
     private readonly Dictionary<Uri, (byte[] Bytes, string MediaType)> quoteImages = new();
     private readonly Dictionary<string, InlineMailImage> inlineResources = new(StringComparer.Ordinal);
     private int quoteImageBytes;
@@ -23,7 +29,142 @@ internal sealed class HtmlMailPreview : WebView2
     private int displayVersion;
     private bool allowRemoteImages;
     private bool allowInlineImages;
-    public HtmlMailPreview() => DefaultBackgroundColor = Color.White;
+    public HtmlMailPreview()
+    {
+        DefaultBackgroundColor = Color.White;
+        memoryTimer.Tick += (_, _) =>
+        {
+            memoryTimer.Stop();
+            if (Form.ActiveForm != memoryOwner)
+                SetMemoryTarget(true);
+        };
+    }
+
+    protected override void OnParentChanged(EventArgs e)
+    {
+        base.OnParentChanged(e);
+        AttachMemoryOwner();
+    }
+
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        base.OnVisibleChanged(e);
+        UpdateMemoryPolicy();
+    }
+
+    private void AttachMemoryOwner()
+    {
+        var owner = FindForm();
+        if (memoryOwner == owner)
+            return;
+        if (memoryOwner is not null)
+        {
+            memoryOwner.Activated -= MemoryOwnerActivated;
+            memoryOwner.Deactivate -= MemoryOwnerDeactivated;
+            memoryOwner.Resize -= MemoryOwnerChanged;
+            memoryOwner.VisibleChanged -= MemoryOwnerChanged;
+        }
+        memoryOwner = owner;
+        if (owner is not null)
+        {
+            owner.Activated += MemoryOwnerActivated;
+            owner.Deactivate += MemoryOwnerDeactivated;
+            owner.Resize += MemoryOwnerChanged;
+            owner.VisibleChanged += MemoryOwnerChanged;
+        }
+        UpdateMemoryPolicy();
+    }
+
+    private void MemoryOwnerChanged(object? sender, EventArgs e) => UpdateMemoryPolicy();
+
+    private void MemoryOwnerActivated(object? sender, EventArgs e)
+    {
+        memoryTimer.Stop();
+        if (Visible && memoryOwner?.WindowState != FormWindowState.Minimized)
+            SetMemoryTarget(false);
+    }
+
+    private void MemoryOwnerDeactivated(object? sender, EventArgs e)
+    {
+        // ActiveForm can still refer to the old window during Deactivate.
+        if (Visible && memoryOwner is { Visible: true, WindowState: not FormWindowState.Minimized })
+            memoryTimer.Start();
+        else
+            UpdateMemoryPolicy();
+    }
+
+    private void UpdateMemoryPolicy()
+    {
+        if (IsDisposed || Disposing)
+            return;
+        if (!Visible || memoryOwner is null || !memoryOwner.Visible || memoryOwner.WindowState == FormWindowState.Minimized)
+        {
+            memoryTimer.Stop();
+            SetMemoryTarget(true);
+        }
+        else if (Form.ActiveForm == memoryOwner)
+        {
+            memoryTimer.Stop();
+            SetMemoryTarget(false);
+        }
+        else if (!memoryTimer.Enabled)
+            memoryTimer.Start();
+    }
+
+    private void SetMemoryTarget(bool low)
+    {
+        lowMemoryRequested = low;
+        if (appliedMemoryTarget == low)
+            return;
+        if (memoryTargetQueued || !IsHandleCreated || IsDisposed || Disposing || CoreWebView2 is null)
+            return;
+        memoryTargetQueued = true;
+        this.PostIfHandleAvailable(() =>
+        {
+            memoryTargetQueued = false;
+            ApplyMemoryTarget();
+        });
+    }
+
+    private void ApplyMemoryTarget()
+    {
+        if (appliedMemoryTarget == lowMemoryRequested)
+            return;
+        try
+        {
+            if (CoreWebView2 is { } browser)
+            {
+                browser.MemoryUsageTargetLevel = lowMemoryRequested
+                    ? CoreWebView2MemoryUsageTargetLevel.Low : CoreWebView2MemoryUsageTargetLevel.Normal;
+                appliedMemoryTarget = lowMemoryRequested;
+            }
+        }
+        catch (Exception error) when (error is InvalidOperationException or NotImplementedException or
+            System.Runtime.InteropServices.COMException)
+        {
+            // Older runtimes and a renderer that is shutting down may reject the hint.
+        }
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            memoryTimer.Dispose();
+            if (memoryOwner is not null)
+            {
+                memoryOwner.Activated -= MemoryOwnerActivated;
+                memoryOwner.Deactivate -= MemoryOwnerDeactivated;
+                memoryOwner.Resize -= MemoryOwnerChanged;
+                memoryOwner.VisibleChanged -= MemoryOwnerChanged;
+                memoryOwner = null;
+            }
+            quoteImages.Clear();
+            inlineResources.Clear();
+            documentReady?.TrySetResult(false);
+        }
+        base.Dispose(disposing);
+    }
 
     private static async Task ApplyColorSchemeAsync(CoreWebView2 browser)
     {
@@ -75,6 +216,7 @@ internal sealed class HtmlMailPreview : WebView2
     public async Task<bool> DisplayAsync(MailContent content, bool showRemoteImages, bool showInlineImages = false)
     {
         ClearDisplay();
+        SetMemoryTarget(false);
         int version = displayVersion;
         await navigationGate.WaitAsync();
         bool showingDocument = false;
@@ -87,25 +229,18 @@ internal sealed class HtmlMailPreview : WebView2
             if (IsDisposed || version != displayVersion)
                 return false;
 
-            navigationTarget = $"http://{PreviewHost}/{Guid.NewGuid():N}";
+            string target = $"http://{PreviewHost}/{Guid.NewGuid():N}";
+            navigationTarget = target;
             allowRemoteImages = showRemoteImages;
             allowInlineImages = showInlineImages;
-            string html = content.Html ?? "";
-            if ((showRemoteImages || showInlineImages) && content.InlineImages is { Count: > 0 })
-            {
-                var resourceUrls = new Dictionary<InlineMailImage, string>(ReferenceEqualityComparer.Instance);
-                html = content.HtmlWithInlineImages(image =>
-                {
-                    if (!resourceUrls.TryGetValue(image, out var url))
-                    {
-                        url = $"{navigationTarget}/image/{resourceUrls.Count}";
-                        resourceUrls.Add(image, url);
-                        inlineResources.Add(url, image);
-                    }
-                    return url;
-                }) ?? html;
-            }
-            navigationDocument = Encoding.UTF8.GetBytes(BuildDocument(html, allowRemoteImages));
+            // Parsing and rewriting large HTML messages must not block the UI
+            // shared by the inbox, composer and all pop-out preview windows.
+            var prepared = await Task.Run(() => PrepareDocument(content, showRemoteImages, showInlineImages, target));
+            if (IsDisposed || version != displayVersion)
+                return false;
+            foreach (var (url, resource) in prepared.Resources)
+                inlineResources.Add(url, resource);
+            navigationDocument = prepared.Document;
             documentReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
             CoreWebView2.Navigate(navigationTarget);
             bool loaded = await documentReady.Task.WaitAsync(TimeSpan.FromSeconds(10));
@@ -139,15 +274,49 @@ internal sealed class HtmlMailPreview : WebView2
         }
     }
 
+    private static (byte[] Document, Dictionary<string, InlineMailImage> Resources) PrepareDocument(
+        MailContent content, bool showRemoteImages, bool showInlineImages, string target)
+    {
+        var resources = new Dictionary<string, InlineMailImage>(StringComparer.Ordinal);
+        string html = content.Html ?? "";
+        if ((showRemoteImages || showInlineImages) && content.InlineImages is { Count: > 0 })
+        {
+            var resourceUrls = new Dictionary<InlineMailImage, string>(ReferenceEqualityComparer.Instance);
+            html = content.HtmlWithInlineImages(image =>
+            {
+                if (!resourceUrls.TryGetValue(image, out var url))
+                {
+                    url = $"{target}/image/{resourceUrls.Count}";
+                    resourceUrls.Add(image, url);
+                    resources.Add(url, image);
+                }
+                return url;
+            }) ?? html;
+        }
+        return (Encoding.UTF8.GetBytes(BuildDocument(html, showRemoteImages)), resources);
+    }
+
     private async Task InitializeBrowserAsync()
     {
         string dataPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "Lit3Mail", "HtmlPreview");
-        var environment = await CoreWebView2Environment.CreateAsync(userDataFolder: dataPath);
+        var pending = sharedEnvironment ??= CoreWebView2Environment.CreateAsync(userDataFolder: dataPath);
+        CoreWebView2Environment environment;
+        try { environment = await pending; }
+        catch
+        {
+            if (ReferenceEquals(sharedEnvironment, pending))
+                sharedEnvironment = null;
+            throw;
+        }
+        if (IsDisposed)
+            return;
         var options = environment.CreateCoreWebView2ControllerOptions();
         options.IsInPrivateModeEnabled = true;
         await EnsureCoreWebView2Async(environment, options);
         var core = CoreWebView2;
+        AttachMemoryOwner();
+        SetMemoryTarget(lowMemoryRequested);
         await ApplyColorSchemeAsync(core);
         var settings = core.Settings;
         settings.IsScriptEnabled = true; // The document CSP blocks sender scripts.
@@ -317,16 +486,21 @@ internal sealed class HtmlMailPreview : WebView2
                         pendingBody = download.Body;
                         if (!IsDisposed && version == displayVersion && allowRemoteImages)
                         {
-                            e.Response = environment.CreateWebResourceResponse(download.Body, 200, "OK",
+                            if (resource == RemoteMailResource.Image)
+                            {
+                                byte[] bytes = PreviewImageBuffers.Share(download.Body.ToArray());
+                                download.Body.Dispose();
+                                // The response and quote cache read the same immutable bytes.
+                                pendingBody = new MemoryStream(bytes, writable: false);
+                                if (!quoteImages.ContainsKey(uri) && bytes.Length <= MaxQuoteImageBytes - quoteImageBytes)
+                                {
+                                    quoteImages.Add(uri, (bytes, download.MediaType));
+                                    quoteImageBytes += bytes.Length;
+                                }
+                            }
+                            e.Response = environment.CreateWebResourceResponse(pendingBody, 200, "OK",
                                 $"Content-Type: {download.MediaType}\r\nCache-Control: no-store\r\n" +
                                 "X-Content-Type-Options: nosniff\r\nAccess-Control-Allow-Origin: *");
-                            if (resource == RemoteMailResource.Image && !quoteImages.ContainsKey(uri) &&
-                                download.Body.Length <= MaxQuoteImageBytes - quoteImageBytes)
-                            {
-                                byte[] bytes = download.Body.ToArray();
-                                quoteImages.Add(uri, (bytes, download.MediaType));
-                                quoteImageBytes += bytes.Length;
-                            }
                             pendingBody = null;
                         }
                     }

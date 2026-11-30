@@ -32,6 +32,7 @@ internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing
     ];
 
     private readonly ConcurrentDictionary<Guid, (string Folder, uint Validity, UniqueId Uid)> messages = new();
+    private readonly SemaphoreSlim flagUpdateGate = new(1, 1);
     private readonly Dictionary<Guid, PreviewStructure> previewStructures = new();
     private readonly Queue<Guid> previewStructureOrder = new();
 
@@ -862,6 +863,21 @@ internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing
     }
 
     public async Task UpdateFlagsAsync(string folderName, Guid id, bool? read, bool? star, CancellationToken token)
+    {
+        // A selection can update many messages at once. Limit flag writes per account
+        // so rapid clicks do not exhaust the server's simultaneous connection limit.
+        await flagUpdateGate.WaitAsync(token);
+        try
+        {
+            await UpdateFlagsCoreAsync(folderName, id, read, star, token);
+        }
+        finally
+        {
+            flagUpdateGate.Release();
+        }
+    }
+
+    private async Task UpdateFlagsCoreAsync(string folderName, Guid id, bool? read, bool? star, CancellationToken token)
     {
         using var client = new ImapClient();
         IMailFolder folder;

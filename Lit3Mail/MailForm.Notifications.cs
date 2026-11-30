@@ -15,6 +15,7 @@ public partial class MailForm
     }
     private sealed record NotificationCheck(MailAccount Account, InboxNotificationCursor Cursor, int Count,
         ServerMailbox.InboxArrivalPreview? Preview = null);
+    private sealed record PreparedMailReminder(NotificationCheck Check, IReadOnlyList<MailSummary> Summaries);
 
     private readonly Dictionary<MailAccount, InboxNotificationCursor> notificationCursors = new();
     private readonly Dictionary<MailAccount, NotificationCheck> pendingMailReminders = new();
@@ -106,13 +107,13 @@ public partial class MailForm
                     var prepared = await Task.Run(async () =>
                     {
                         if (database is not { } store)
-                            return (NotificationCheck?)null;
+                            return (PreparedMailReminder?)null;
                         string? revision = store.GetFolderCacheRevision(check.Account.Id, "Inbox");
                         var summaries = await check.Cursor.Mailbox.ListAsync("Inbox", "", timeout.Token,
                             null, LocalDatabase.FolderCacheLimit);
                         timeout.Token.ThrowIfCancellationRequested();
                         if (check.Preview is { } preview && !summaries.Any(mail => mail.Id == preview.MessageId))
-                            return check with { Count = 0 }; // The notified mail has since left the Inbox.
+                            return new PreparedMailReminder(check with { Count = 0 }, summaries); // The notified mail has since left the Inbox.
                         store.SaveFolderCache(check.Account.Id, "Inbox", key, summaries,
                             onlyIfUnchanged: true, expectedRevision: revision);
                         if (check.Preview is { } target)
@@ -128,14 +129,17 @@ public partial class MailForm
                                         completePreview: true);
                             }
                         }
-                        return check;
+                        return new PreparedMailReminder(check, summaries);
                     }, timeout.Token);
                     if (prepared is not null && !timeout.IsCancellationRequested && IsCurrent(check.Account, check.Cursor) &&
                         ReferenceEquals(pendingMailReminders.GetValueOrDefault(check.Account), check) &&
                         unfocusedSince is not null && !recoveringFromSleep)
                     {
-                        if (prepared.Count > 0)
-                            ready.Add(prepared);
+                        if (prepared.Check.Count > 0)
+                        {
+                            if (PublishPreparedNotificationInbox(prepared))
+                                ready.Add(prepared.Check);
+                        }
                         else
                             pendingMailReminders.Remove(check.Account);
                     }
@@ -153,6 +157,25 @@ public partial class MailForm
             preparingMailReminders = false;
             ResumeBackgroundCache();
         }
+    }
+
+    private bool PublishPreparedNotificationInbox(PreparedMailReminder prepared)
+    {
+        var check = prepared.Check;
+        if (SelectedFolder is not { Folder: "Inbox" } entry || entry.Account != check.Account ||
+            !string.IsNullOrWhiteSpace(search.Text))
+            return true; // Other folders and filtered lists load from the prepared cache when opened.
+        if (folderLoad is not null || updatingMessageFolders)
+            return false; // A list already loading could overwrite arrivals with its earlier snapshot.
+
+        var existing = messages.Rows.Cast<DataGridViewRow>().Select(row => (MailSummary)row.Tag!).ToArray();
+        var present = existing.Select(mail => mail.Id).ToHashSet();
+        pendingMoves.TryGetValue((entry, check.Cursor.Mailbox), out var moving);
+        var arrivals = prepared.Summaries.Where(mail => !present.Contains(mail.Id) && moving?.Contains(mail.Id) != true).ToArray();
+        if (arrivals.Length > 0)
+            RenderFolder(existing.Concat(arrivals).ToArray(), SelectedMessage);
+        return check.Preview is null || messages.Rows.Cast<DataGridViewRow>()
+            .Any(row => row.Tag is MailSummary mail && mail.Id == check.Preview.MessageId);
     }
 
     private void OnNotificationInvoked(AppNotificationManager _, AppNotificationActivatedEventArgs args)

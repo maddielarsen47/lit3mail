@@ -1,0 +1,485 @@
+namespace Lit3Mail;
+
+public partial class MailForm
+{
+    private readonly Button popOutPreview = new()
+    {
+        AccessibleName = "Open email in a new window", Tag = ToolbarIcon.PopOut,
+        Dock = DockStyle.Right, Width = 28, FlatStyle = FlatStyle.Flat,
+        UseVisualStyleBackColor = false, Margin = Padding.Empty, Enabled = false
+    };
+    private readonly HashSet<PreviewWindow> previewWindows = [];
+    private Point? nextPreviewLocation;
+
+    private void ClosePreviewWindows()
+    {
+        foreach (var window in previewWindows.ToArray())
+            window.Dispose();
+        previewWindows.Clear();
+        nextPreviewLocation = null;
+    }
+
+    private void PopOutPreview(MailSummary? message = null)
+    {
+        var mail = message ?? PreviewMessage;
+        if (mail is null || backgroundShutdown)
+            return;
+
+        // Capture the message, account, content and permissions before selection changes.
+        var entry = SelectedFolder;
+        var mailbox = openedEml?.Id == mail.Id ? null : entry?.Account.Mailbox;
+        var content = PreviewMessage?.Id == mail.Id ? previewContent : null;
+        string? connectionKey = database is not null && entry is not null && openedEml?.Id != mail.Id &&
+            (mailbox is ServerMailbox || mailbox is null) ? entry.Account.ConnectionKey() : null;
+        bool canLoad = mailbox is not null && !NetworkUnavailable() && (!showingCachedFolder ||
+            mailbox is ServerMailbox server && server.KnowsMessage(mail.Id));
+        var window = new PreviewWindow(mail, LoadContent, mailbox, ShouldShowRemoteContent(mail.Id),
+            mailboxLifetime.Token, entry is not null && openedEml?.Id != mail.Id,
+            entry?.Folder == "Drafts", RunAction)
+        {
+            Icon = Icon, Font = Font, BackColor = preview.BackColor, ForeColor = previewSubject.ForeColor
+        };
+        var area = Screen.FromControl(this).WorkingArea;
+        window.Size = new Size(Math.Min(window.Width, area.Width), Math.Min(window.Height, area.Height));
+        int step = LogicalToDeviceUnits(28);
+        var location = previewWindows.Count > 0 && nextPreviewLocation is { } next
+            ? next : new Point(area.Left + (area.Width - window.Width) / 2,
+                area.Top + (area.Height - window.Height) / 2);
+        if (location.X + window.Width > area.Right)
+            location.X = area.Left;
+        if (location.Y + window.Height > area.Bottom)
+            location.Y = area.Top;
+        location.X = Math.Max(area.Left, location.X);
+        location.Y = Math.Max(area.Top, location.Y);
+        window.StartPosition = FormStartPosition.Manual;
+        window.Location = location;
+        nextPreviewLocation = new Point(location.X + step, location.Y + step);
+        previewWindows.Add(window);
+        window.Disposed += (_, _) => previewWindows.Remove(window);
+        window.ApplyTheme(this);
+        window.Show(this);
+
+        async Task RunAction(string action, PreviewWindow source)
+        {
+            if (entry is null || !ReferenceEquals(entry.Account.Mailbox, mailbox))
+                return;
+            try
+            {
+                if (action is "Reply" or "Reply All" or "Forward" && source.Content is { } body)
+                {
+                    await OpenResponseAsync(action != "Forward", action == "Reply All",
+                        entry, mail, body, source.AllowsImages);
+                    return;
+                }
+                // Existing mail actions use the main selection. Resolve this window's
+                // captured message first, and never fall back to another selected email.
+                bool reload = SelectedFolder != entry || search.TextLength > 0;
+                if (search.TextLength > 0)
+                {
+                    bool previous = suppressSearchReload;
+                    suppressSearchReload = true;
+                    try { search.Clear(); }
+                    finally { suppressSearchReload = previous; }
+                }
+                if (SelectedFolder != entry)
+                {
+                    var target = folders.Items.OfType<FolderEntry>().FirstOrDefault(item => item == entry);
+                    if (target is null)
+                        return;
+                    folders.SelectedItem = target;
+                }
+                if (reload)
+                    await ShowFolder(mail);
+                if (source.IsDisposed)
+                    return;
+                var row = messages.Rows.Cast<DataGridViewRow>()
+                    .FirstOrDefault(item => item.Tag is MailSummary summary && summary.Id == mail.Id);
+                if (SelectedFolder != entry || row is null)
+                {
+                    ThemedPopup.Show(source, "This email is no longer available in its original folder.", Text);
+                    return;
+                }
+                messages.ClearSelection();
+                messages.CurrentCell = row.Cells[3];
+                row.Selected = true;
+                await SelectCurrentMessage();
+                if (source.IsDisposed || SelectedFolder != entry || SelectedMessage?.Id != mail.Id ||
+                    !ReferenceEquals(entry.Account.Mailbox, mailbox))
+                    return;
+                switch (action)
+                {
+                    case "Edit Draft": await OpenServerDraftAsync(); break;
+                    case "Delete": await DeleteSelectedMessages(); break;
+                    case "Move":
+                        var menu = new ContextMenuStrip();
+                        menu.Closed += (_, _) => source.PostIfHandleAvailable(menu.Dispose);
+                        ShowMoveMenu(menu, source.MoveButton);
+                        break;
+                }
+            }
+            catch (OperationCanceledException) { }
+            catch (Exception error)
+            {
+                if (!source.IsDisposed)
+                    ThemedPopup.Show(source, MailOperationError(error, "Could not complete the email action."), Text);
+            }
+        }
+
+        async Task<MailContent> LoadContent(CancellationToken token)
+        {
+            if (content is not null)
+            {
+                var snapshot = content;
+                content = null;
+                return snapshot;
+            }
+            MailContent? cached = null;
+            if (connectionKey is not null && entry is not null)
+            {
+                try
+                {
+                    cached = await Task.Run(() => database!.LoadMessageBody(
+                        entry.Account.Id, mail.Folder, connectionKey, mail.Id), token);
+                }
+                catch (Microsoft.Data.Sqlite.SqliteException) { }
+            }
+            if (cached is not null && (cached.InlineImages is not null || !canLoad))
+                return cached;
+            if (canLoad && mailbox is not null)
+            {
+                try { return await mailbox.LoadContentAsync(mail.Id, token); }
+                catch (Exception) when (!token.IsCancellationRequested && cached is not null) { return cached; }
+            }
+            return cached ?? new MailContent("This message body is not saved on this computer. Connect to the mail server to read it.");
+        }
+    }
+
+    private sealed class PreviewWindow : Form
+    {
+        private readonly CancellationTokenSource lifetime;
+        private readonly CancellationToken loadToken;
+        private readonly HtmlMailPreview html = new() { Dock = DockStyle.Fill, AccessibleName = "HTML email body" };
+        private readonly RichTextBox body = new()
+        {
+            Dock = DockStyle.Fill, ReadOnly = true, BorderStyle = BorderStyle.None,
+            DetectUrls = false, Text = "Loading mail...", AccessibleName = "Email body"
+        };
+        private readonly Button images = new() { Text = "⚠ Show images", AccessibleName = "Show images", AutoSize = true, Visible = false };
+        private readonly FlowLayoutPanel actions = new() { Dock = DockStyle.Top, AutoSize = true, WrapContents = true };
+        public Button MoveButton { get; } = new() { Text = "Move...", AutoSize = true };
+        private readonly ComboBox attachments = new()
+        {
+            Width = 240, DropDownStyle = ComboBoxStyle.DropDownList,
+            FlatStyle = FlatStyle.Flat, DrawMode = DrawMode.OwnerDrawFixed,
+            DisplayMember = nameof(MailAttachmentInfo.FileName), AccessibleName = "Received attachments"
+        };
+        private readonly Button save = new() { Text = "Save As...", AutoSize = true };
+        private readonly Button open = new() { Text = "Open", AutoSize = true };
+        private readonly Button saveAll = new() { Text = "Save All...", AutoSize = true };
+        private readonly Label attachmentStatus = new() { AutoSize = true, Visible = false };
+        private readonly Button retryAttachments = new() { Text = "Retry attachments", AutoSize = true, Visible = false };
+        private readonly List<string> openedFiles = [];
+        private readonly FlowLayoutPanel files = new() { Dock = DockStyle.Top, AutoSize = true, Visible = false };
+        private MailContent? content;
+        public MailContent? Content => content;
+        public bool AllowsImages => showImages;
+        private bool showImages;
+        private int displayAttempt;
+
+        public PreviewWindow(MailSummary mail, Func<CancellationToken, Task<MailContent>> load,
+            IMailbox? mailbox, bool allowImages, CancellationToken token, bool serverMessage,
+            bool draft, Func<string, PreviewWindow, Task> runAction)
+        {
+            lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
+            loadToken = lifetime.Token;
+            showImages = allowImages;
+            Text = mail.Subject + " — Lit3Mail";
+            ClientSize = new Size(900, 680);
+            MinimumSize = new Size(480, 360);
+            Padding = new Padding(20, 12, 20, 12);
+            var subject = new PreviewHeaderTextBox
+            {
+                Text = mail.Subject, AccessibleName = "Subject", Dock = DockStyle.Top,
+                Multiline = true, ReadOnly = true, BorderStyle = BorderStyle.None, AutoSize = false,
+                TabStop = false
+            };
+            var subjectFont = new Font("Segoe UI", 18, FontStyle.Bold);
+            subject.Font = subjectFont;
+            var details = new PreviewHeaderTextBox
+            {
+                Text = MessagePreviewDetails(mail), AccessibleName = "Message addresses and details",
+                Dock = DockStyle.Top, Multiline = true, ReadOnly = true,
+                BorderStyle = BorderStyle.None, AutoSize = false, TabStop = false
+            };
+            foreach (string name in new[] { "Edit Draft", "Reply", "Reply All", "Forward", "Move", "Delete" })
+            {
+                var button = name == "Move" ? MoveButton : new Button
+                {
+                    Text = name == "Delete" ? "🗑 Delete" : name, AccessibleName = name, AutoSize = true
+                };
+                button.Enabled = false;
+                button.Tag = name;
+                button.Visible = name != "Edit Draft" || draft;
+                button.Click += async (_, _) =>
+                {
+                    foreach (Button action in actions.Controls.OfType<Button>())
+                        action.Enabled = false;
+                    try { await runAction(name, this); }
+                    finally
+                    {
+                        if (!IsDisposed)
+                            foreach (Button action in actions.Controls.OfType<Button>())
+                                action.Enabled = CanUseAction(action);
+                    }
+                };
+                actions.Controls.Add(button);
+            }
+            actions.Controls.Add(images);
+            files.Controls.Add(attachments);
+            files.Controls.Add(open);
+            files.Controls.Add(save);
+            files.Controls.Add(saveAll);
+            files.Controls.Add(attachmentStatus);
+            files.Controls.Add(retryAttachments);
+            retryAttachments.Click += async (_, _) => await LoadAttachmentsAsync();
+            actions.Padding = new Padding(0, 0, 0, LogicalToDeviceUnits(8));
+            files.Padding = new Padding(0, 0, 0, LogicalToDeviceUnits(8));
+            files.VisibleChanged += (_, _) =>
+                actions.Padding = new Padding(0, 0, 0, files.Visible ? 0 : LogicalToDeviceUnits(8));
+            attachments.DrawItem += (_, e) =>
+            {
+                bool selected = (e.State & DrawItemState.Selected) != 0 &&
+                    (e.State & DrawItemState.ComboBoxEdit) == 0;
+                Color background = selected ? SystemColors.Highlight : attachments.BackColor;
+                Color ink = selected ? SystemColors.HighlightText : attachments.ForeColor;
+                using var fill = new SolidBrush(background);
+                e.Graphics.FillRectangle(fill, e.Bounds);
+                if (e.Index >= 0)
+                    TextRenderer.DrawText(e.Graphics, attachments.GetItemText(attachments.Items[e.Index]),
+                        e.Font, Rectangle.Inflate(e.Bounds, -4, 0), ink,
+                        TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine |
+                        TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+                e.DrawFocusRectangle();
+            };
+            Controls.Add(html);
+            Controls.Add(body);
+            Controls.Add(files);
+            Controls.Add(actions);
+            Controls.Add(details);
+            Controls.Add(subject);
+            var menu = new ContextMenuStrip();
+            var copy = menu.Items.Add("Copy", null, (_, _) => body.Copy());
+            menu.Opening += (_, _) => copy.Enabled = body.SelectionLength > 0;
+            body.ContextMenuStrip = menu;
+            void LayoutHeaders()
+            {
+                int width = Math.Max(1, ClientSize.Width - Padding.Horizontal);
+                subject.Height = PreviewTextHeight(subject, width) + 6;
+                details.Height = PreviewTextHeight(details, width) + 10;
+            }
+            SizeChanged += (_, _) => LayoutHeaders();
+            Shown += async (_, _) =>
+            {
+                subject.BackColor = details.BackColor = BackColor;
+                subject.ForeColor = details.ForeColor = ForeColor;
+                LayoutHeaders();
+                subject.Select(0, 0);
+                details.Select(0, 0);
+                body.Focus();
+                try
+                {
+                    content = await load(loadToken);
+                    if (IsDisposed || loadToken.IsCancellationRequested)
+                        return;
+                    await DisplayBody();
+                    if (IsDisposed || loadToken.IsCancellationRequested)
+                        return;
+                    foreach (Button action in actions.Controls.OfType<Button>())
+                        action.Enabled = CanUseAction(action);
+                    await LoadAttachmentsAsync();
+                }
+                catch (OperationCanceledException) when (loadToken.IsCancellationRequested) { }
+                catch (Exception error)
+                {
+                    if (!IsDisposed && content is null)
+                        body.Text = MailOperationError(error, "Could not load the message.");
+                }
+            };
+            images.Click += async (_, _) => { showImages = true; await DisplayBody(); };
+            save.Click += async (_, _) => await SaveAttachment(false);
+            open.Click += async (_, _) => await SaveAttachment(true);
+            saveAll.Click += async (_, _) =>
+            {
+                if (mailbox is null)
+                    return;
+                using var picker = new FolderBrowserDialog { Description = "Choose a folder to save all attachments", UseDescriptionForTitle = true };
+                if (picker.ShowDialog(this) != DialogResult.OK)
+                    return;
+                open.Enabled = save.Enabled = saveAll.Enabled = false;
+                try
+                {
+                    var failed = await SaveAttachmentsToFolderAsync(mailbox, mail.Id,
+                        attachments.Items.Cast<MailAttachmentInfo>().ToArray(), picker.SelectedPath, loadToken);
+                    if (!IsDisposed && failed.Count > 0)
+                        ThemedPopup.Show(this, "Could not save: " + string.Join(", ", failed), "Lit3Mail");
+                }
+                catch (OperationCanceledException) when (loadToken.IsCancellationRequested) { }
+                finally { if (!IsDisposed) open.Enabled = save.Enabled = saveAll.Enabled = true; }
+            };
+
+            bool CanUseAction(Button button) => button == images || serverMessage &&
+                (button.Tag is "Reply" or "Reply All" or "Forward" || mailbox is not null);
+
+            async Task LoadAttachmentsAsync()
+            {
+                if (IsDisposed || loadToken.IsCancellationRequested || content is null)
+                    return;
+                attachments.Visible = open.Visible = save.Visible = saveAll.Visible = false;
+                retryAttachments.Hide();
+                if (!mail.Attachments && content.AttachmentList is not { Count: > 0 })
+                    return;
+                attachmentStatus.Text = "Loading attachments...";
+                attachmentStatus.Show();
+                files.Show();
+                try
+                {
+                    var list = content.AttachmentList;
+                    if (list is null)
+                    {
+                        if (mailbox is null)
+                            throw new InvalidOperationException("Connect to the mail server to load attachments.");
+                        list = await mailbox.GetAttachmentsAsync(mail.Id, loadToken);
+                    }
+                    if (IsDisposed || loadToken.IsCancellationRequested)
+                        return;
+                    attachmentStatus.Hide();
+                    attachments.Items.Clear();
+                    if (list.Count == 0)
+                    {
+                        files.Hide();
+                        return;
+                    }
+                    attachments.Items.AddRange(list.Cast<object>().ToArray());
+                    attachments.SelectedIndex = 0;
+                    attachments.Visible = open.Visible = save.Visible = saveAll.Visible = true;
+                    open.Enabled = save.Enabled = saveAll.Enabled = mailbox is not null;
+                }
+                catch (OperationCanceledException) when (loadToken.IsCancellationRequested) { }
+                catch (Exception error)
+                {
+                    if (IsDisposed)
+                        return;
+                    attachmentStatus.Text = MailOperationError(error, "Could not load attachments.");
+                    attachmentStatus.MaximumSize = new Size(Math.Max(1, ClientSize.Width - Padding.Horizontal), 0);
+                    retryAttachments.Visible = mailbox is not null;
+                }
+            }
+
+            async Task SaveAttachment(bool launch)
+            {
+                if (mailbox is null || attachments.SelectedItem is not MailAttachmentInfo attachment)
+                    return;
+                string? path = null;
+                try
+                {
+                    if (launch)
+                    {
+                        string directory = Path.Combine(Path.GetTempPath(), "Lit3Mail", Guid.NewGuid().ToString("N"));
+                        path = Path.Combine(directory, SafeAttachmentName(attachment.FileName));
+                        Directory.CreateDirectory(directory);
+                    }
+                    else
+                    {
+                        using var picker = new SaveFileDialog
+                        {
+                            FileName = SafeAttachmentName(attachment.FileName), Title = "Save attachment", RestoreDirectory = true
+                        };
+                        if (picker.ShowDialog(this) != DialogResult.OK)
+                            return;
+                        path = picker.FileName;
+                    }
+                    open.Enabled = save.Enabled = saveAll.Enabled = false;
+                    await DownloadAttachmentToFileAsync(mailbox, mail.Id, attachment.PartId,
+                        path, launch, loadToken);
+                    if (launch && !IsDisposed)
+                    {
+                        using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path) { UseShellExecute = true });
+                        openedFiles.Add(path);
+                    }
+                }
+                catch (OperationCanceledException) when (loadToken.IsCancellationRequested) { }
+                catch (Exception error)
+                {
+                    if (!IsDisposed)
+                        ThemedPopup.Show(this, MailOperationError(error,
+                            launch ? "Could not open the attachment." : "Could not save the attachment."), "Lit3Mail");
+                }
+                finally
+                {
+                    if (launch && path is not null && !openedFiles.Contains(path))
+                        DeleteOpenedAttachment(path);
+                    if (!IsDisposed) open.Enabled = save.Enabled = saveAll.Enabled = true;
+                }
+            }
+            Disposed += (_, _) =>
+            {
+                lifetime.Cancel();
+                lifetime.Dispose();
+                content = null;
+                menu.Dispose();
+                subjectFont.Dispose();
+                foreach (string path in openedFiles)
+                    DeleteOpenedAttachment(path);
+            };
+        }
+
+        public void ApplyTheme(MailForm owner)
+        {
+            BackColor = owner.preview.BackColor;
+            ForeColor = owner.previewSubject.ForeColor;
+            foreach (var field in Controls.OfType<PreviewHeaderTextBox>())
+            {
+                field.BackColor = BackColor;
+                field.ForeColor = ForeColor;
+            }
+            actions.BackColor = files.BackColor = BackColor;
+            actions.ForeColor = files.ForeColor = ForeColor;
+            attachments.BackColor = owner.reply.BackColor;
+            attachments.ForeColor = owner.reply.ForeColor;
+            foreach (var button in actions.Controls.OfType<Button>().Concat(files.Controls.OfType<Button>()))
+                owner.StyleButton(button, owner.reply.BackColor, owner.reply.ForeColor,
+                    owner.reply.FlatAppearance.BorderColor, owner.reply.FlatAppearance.MouseOverBackColor);
+            int pickerChrome = attachments.Height - attachments.ItemHeight;
+            attachments.ItemHeight = Math.Max(1, open.Height - pickerChrome);
+            body.BackColor = owner.previewBody.BackColor;
+            body.ForeColor = owner.previewBody.ForeColor;
+            if (body.ContextMenuStrip is { } menu)
+                menu.Renderer = owner.exportMenu.Renderer;
+            EntryBorderTheme.Apply(this, owner.reply.FlatAppearance.BorderColor);
+            ScrollbarTheme.Apply(this, owner.darkTitleBar);
+            if (IsHandleCreated)
+            {
+                int dark = owner.darkTitleBar ? 1 : 0;
+                DwmSetWindowAttribute(Handle, UseImmersiveDarkMode, ref dark, sizeof(int));
+            }
+            else
+                HandleCreated += (_, _) => ApplyTheme(owner);
+        }
+
+        private async Task DisplayBody()
+        {
+            if (content is null || IsDisposed)
+                return;
+            int attempt = ++displayAttempt;
+            body.Text = content.PreviewTooLarge ? "This message body is too large to preview." :
+                string.IsNullOrWhiteSpace(content.Body) ? "No message body was available to preview." : content.Body;
+            if (string.IsNullOrEmpty(content.Html))
+                return;
+            bool loaded = await html.DisplayAsync(content, showImages);
+            if (IsDisposed || attempt != displayAttempt)
+                return;
+            body.Visible = !loaded;
+            images.Visible = !showImages || !loaded;
+        }
+    }
+}

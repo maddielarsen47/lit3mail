@@ -18,8 +18,18 @@ public partial class MailForm : Form, IMessageFilter
     private bool suppressSearchReload;
     private Guid? selectedMessageId;
     private bool selectionMade;
-    private MailSummary? SelectedMessage => selectionMade && messages.SelectedRows.Count == 1
-        ? messages.SelectedRows[0].Tag as MailSummary : null;
+    private MailSummary? SelectedMessage
+    {
+        get
+        {
+            if (!selectionMade)
+                return null;
+            // Use the maintained selection indices, not a state scan of every row.
+            // Take one snapshot rather than constructing it twice per lookup.
+            var selected = messages.SelectedRows;
+            return selected.Count == 1 ? selected[0].Tag as MailSummary : null;
+        }
+    }
     private readonly SplitContainer mailPane = new()
     {
         Dock = DockStyle.Fill, Orientation = Orientation.Horizontal,
@@ -261,6 +271,7 @@ public partial class MailForm : Form, IMessageFilter
             Disposed -= releaseResources;
             Application.RemoveMessageFilter(this);
             composeWindow?.Dispose();
+            ClosePreviewWindows();
             envelopeIcon.Dispose();
             uiFont.Dispose();
             headingFont.Dispose();
@@ -326,7 +337,10 @@ public partial class MailForm : Form, IMessageFilter
             offlineIndicator.MaximumSize = new Size(mailPane.Panel1.ClientSize.Width, 0);
         mailPane.Panel1.Controls.Add(composeOperationBar);
         messageSelectionBar.Controls.Add(messageSelectionCount);
+        messageSelectionBar.Controls.Add(popOutPreview);
         messageSelectionBar.Controls.Add(toggleMessageList);
+        hints.SetToolTip(popOutPreview, "Open email in a new window");
+        popOutPreview.Click += (_, _) => PopOutPreview();
         mailPane.Panel1.Controls.Add(messageSelectionBar);
         messages.SelectionChanged += (_, _) =>
             UpdateMessageSelectionCount();
@@ -478,6 +492,10 @@ public partial class MailForm : Form, IMessageFilter
             SortMode = DataGridViewColumnSortMode.Programmatic
         });
 
+        foreach (DataGridViewColumn column in messages.Columns)
+            column.CellTemplate = column is DataGridViewCheckBoxColumn
+                ? new MessageFlagCell() : new MessageTextCell();
+
         messages.ColumnHeaderMouseClick += (_, e) =>
         {
             if (e.ColumnIndex < 0)
@@ -487,10 +505,8 @@ public partial class MailForm : Form, IMessageFilter
         HashSet<Guid>? flagSelection = null;
         int flagColumn = -1;
         Guid? flagMessage = null;
-        Guid? previewAtMouseDown = null;
         messages.BeforeMouseDown += (_, e) =>
         {
-            previewAtMouseDown = null;
             flagSelection = null;
             if (e.Button == MouseButtons.Left && ModifierKeys == Keys.None && selectionMade &&
                 messages.SelectedRows.Count > 1)
@@ -505,30 +521,23 @@ public partial class MailForm : Form, IMessageFilter
                 }
             }
 
-            if (e.Button != MouseButtons.Left || ModifierKeys != Keys.None || SelectedMessage is not { } selected)
-                return;
-
-            var hit = messages.HitTest(e.X, e.Y);
-            if (hit.RowIndex >= 0 && hit.ColumnIndex >= 3 &&
-                messages.Rows[hit.RowIndex].Tag is MailSummary row && row.Id == selected.Id)
-                previewAtMouseDown = selected.Id;
-        };
-        messages.CellMouseClick += async (_, e) =>
-        {
-            var previous = previewAtMouseDown;
-            previewAtMouseDown = null;
-            if (previous is null || e.Button != MouseButtons.Left || ModifierKeys != Keys.None ||
-                e.RowIndex < 0 || e.ColumnIndex < 3 || SelectedMessage?.Id != previous ||
-                messages.Rows[e.RowIndex].Tag is not MailSummary row || row.Id != previous)
-                return;
-
-            messages.ClearSelection();
-            await SelectCurrentMessage();
         };
         messages.CellClick += async (_, e) =>
         {
             if (e.RowIndex >= 0)
                 await SelectCurrentMessage();
+        };
+        messages.CellMouseDoubleClick += (_, e) =>
+        {
+            if (e.Button == MouseButtons.Left && e.RowIndex >= 0 && e.ColumnIndex >= 2 &&
+                messages.Rows[e.RowIndex].Tag is MailSummary mail)
+            {
+                messages.ClearSelection();
+                messages.CurrentCell = messages.Rows[e.RowIndex].Cells[e.ColumnIndex];
+                messages.Rows[e.RowIndex].Selected = true;
+                _ = SelectCurrentMessage();
+                PopOutPreview(mail);
+            }
         };
         messages.KeyDown += async (_, e) =>
         {
@@ -726,7 +735,7 @@ public partial class MailForm : Form, IMessageFilter
                 e.Cancel = choice != DialogResult.Yes;
             }
 
-            if (!e.Cancel && !shutdownReady && e.CloseReason == CloseReason.UserClosing && HasPendingShutdownWork)
+            if (!e.Cancel && !shutdownReady && e.CloseReason == CloseReason.UserClosing)
             {
                 e.Cancel = true;
                 backgroundShutdownCompletion = FinishBackgroundShutdownAsync();
@@ -860,6 +869,7 @@ public partial class MailForm : Form, IMessageFilter
         ApplyAttachmentTheme(surface, chrome, ink, border, selectedBackground);
         messageSelectionBar.BackColor = messageSelectionCount.BackColor = surface;
         StyleButton(toggleMessageList, chrome, ink, border, selectedBackground, autoSize: false);
+        StyleButton(popOutPreview, chrome, ink, border, selectedBackground, autoSize: false);
         toggleMessageList.TextAlign = ContentAlignment.MiddleCenter;
         batchBar.BackColor = batchStatus.BackColor = surface;
         composeOperationBar.BackColor = composeOperationStatus.BackColor = surface;
@@ -916,6 +926,8 @@ public partial class MailForm : Form, IMessageFilter
         if (composeWindow is not null)
             EntryBorderTheme.Apply(composeWindow, border);
         ScrollbarTheme.Apply(this, darkTitleBar);
+        foreach (var window in previewWindows)
+            window.ApplyTheme(this);
         folders.Invalidate();
     }
 
@@ -1012,7 +1024,7 @@ public partial class MailForm : Form, IMessageFilter
             ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(bounds, -4, -4), ink, background);
     }
 
-    private enum ToolbarIcon { Palette, NumberedList, BulletedList, Back, Send, Save, PaperClip }
+    private enum ToolbarIcon { Palette, NumberedList, BulletedList, Back, Send, Save, PaperClip, PopOut }
 
     private static void DrawToolbarIcon(Graphics graphics, Rectangle bounds, Color ink, ToolbarIcon icon)
     {
@@ -1025,7 +1037,14 @@ public partial class MailForm : Form, IMessageFilter
             graphics.ScaleTransform(scale, scale);
             graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             using var pen = new Pen(ink, 1.1f);
-            if (icon == ToolbarIcon.Back)
+            if (icon == ToolbarIcon.PopOut)
+            {
+                graphics.DrawLines(pen, [new Point(7, 3), new Point(2, 3), new Point(2, 14),
+                    new Point(13, 14), new Point(13, 9)]);
+                graphics.DrawLines(pen, [new Point(9, 1), new Point(15, 1), new Point(15, 7)]);
+                graphics.DrawLine(pen, 7, 9, 15, 1);
+            }
+            else if (icon == ToolbarIcon.Back)
             {
                 graphics.DrawLine(pen, 2, 8, 14, 8);
                 graphics.DrawLines(pen, [new Point(7, 3), new Point(2, 8), new Point(7, 13)]);
@@ -1286,7 +1305,7 @@ public partial class MailForm : Form, IMessageFilter
             bool wasCached = showingCachedFolder;
             selected = current;
             if (mailbox is not null && string.IsNullOrWhiteSpace(query) && !IsPendingMoveSource())
-                SetFolderCount(entry.Account, folder, folderMail.Count(mail => !ApplyFlagOverrides(mail).Read), folderMail.Count);
+                SetFolderCount(entry.Account, folder, folderMail.Count(mail => !ApplyFlagOverrides(mail).Read), folderMail.Count, listIsCurrent: true);
             SetCachedFolder(false);
             if (receivedBatch && !seededSearch && !mergedFirstBatch)
                 SortPublishedRows();
@@ -1427,17 +1446,17 @@ public partial class MailForm : Form, IMessageFilter
                 // Other operations can insert rows while this load is awaiting the next batch.
                 var present = messages.Rows.Cast<DataGridViewRow>()
                     .Select(row => ((MailSummary)row.Tag!).Id).ToHashSet();
-                foreach (var mail in SortFolder(newRows))
-                {
-                    if (present.Add(mail.Id))
-                        AddMessageRow(mail);
-                }
+                var rows = SortFolder(newRows).Where(mail => present.Add(mail.Id))
+                    .Select(CreateMessageRow).ToArray();
+                if (rows.Length > 0)
+                    messages.Rows.AddRange(rows);
                 if (!selectionMade)
                     messages.ClearSelection();
             }
             finally
             {
                 rebuildingRows = false;
+                UpdateMessageSelectionCount();
             }
         }
 
@@ -1533,6 +1552,7 @@ public partial class MailForm : Form, IMessageFilter
         finally
         {
             rebuildingRows = false;
+            UpdateMessageSelectionCount();
         }
     }
 
@@ -1593,15 +1613,21 @@ public partial class MailForm : Form, IMessageFilter
         }
     }
 
-    private void SetFolderCount(MailAccount account, string folder, int unread, int total)
+    private void SetFolderCount(MailAccount account, string folder, int unread, int total, bool listIsCurrent = false)
     {
         var count = account.Counts.GetValueOrDefault(folder);
         var updated = new FolderCount(Math.Clamp(unread, 0, total), total, count?.LabelName);
         if (count == updated)
+        {
+            if (!listIsCurrent && NeedsFolderListRetry(account, folder))
+                QueueFolderListRefresh(account, folder);
             return;
+        }
 
         account.Counts = new Dictionary<string, FolderCount>(account.Counts) { [folder] = updated };
         folders.Invalidate();
+        if (!listIsCurrent)
+            QueueFolderListRefresh(account, folder);
     }
 
     private void AdjustFolderCount(MailAccount account, string folder, int unreadDelta, int totalDelta)
@@ -1691,21 +1717,36 @@ public partial class MailForm : Form, IMessageFilter
 
         int firstRow = preserveScrollAnchor ? messages.FirstDisplayedScrollingRowIndex : -1;
         var anchor = firstRow >= 0 ? messages.Rows[firstRow].Tag as MailSummary : null;
+        var existingRows = messages.Rows.Cast<DataGridViewRow>().ToArray();
+        var reusable = existingRows.Where(row => row.Tag is MailSummary)
+            .GroupBy(row => ((MailSummary)row.Tag!).Id).ToDictionary(group => group.Key, group => group.First());
 
         rebuildingRows = true;
         try
         {
-            messages.Rows.Clear();
             var selectedRows = new List<DataGridViewRow>();
+            var rows = new List<DataGridViewRow>();
             int anchorIndex = -1;
             // Cache and server results may contain the same message more than once.
             foreach (var mail in SortFolder(folderMail.DistinctBy(mail => mail.Id).ToArray()))
             {
-                int index = AddMessageRow(mail);
+                var row = reusable.TryGetValue(mail.Id, out var existing) ? existing : CreateMessageRow(mail);
+                if (!Equals(row.Tag, mail))
+                    UpdateMessageRow(row, mail);
+                int index = rows.Count;
+                rows.Add(row);
                 if (selectedIds.Contains(mail.Id))
-                    selectedRows.Add(messages.Rows[index]);
+                    selectedRows.Add(row);
                 if (mail.Id == anchor?.Id)
                     anchorIndex = index;
+            }
+            // Keep cells (and their UI Automation identities) alive across refreshes.
+            // Replacing an unchanged folder creates thousands of new native providers.
+            if (!existingRows.SequenceEqual(rows))
+            {
+                messages.Rows.Clear();
+                if (rows.Count > 0)
+                    messages.Rows.AddRange(rows.ToArray());
             }
 
             messages.Columns[sortColumn].HeaderCell.SortGlyphDirection =
@@ -1718,15 +1759,20 @@ public partial class MailForm : Form, IMessageFilter
                 TryScrollMessagesTo(firstRow == 0 ? 0 :
                     anchorIndex >= 0 ? anchorIndex : Math.Min(firstRow, messages.Rows.Count - 1));
 
-            messages.ClearSelection();
-            foreach (var row in selectedRows)
-                row.Selected = true;
+            var selectedSet = selectedRows.ToHashSet();
+            foreach (var row in rows)
+            {
+                bool select = selectedSet.Contains(row);
+                if (row.Selected != select)
+                    row.Selected = select;
+            }
             selectionMade = selectedRows.Count > 0;
             selectedMessageId = SelectedMessage?.Id;
         }
         finally
         {
             rebuildingRows = false;
+            UpdateMessageSelectionCount();
         }
     }
 
@@ -1735,24 +1781,36 @@ public partial class MailForm : Form, IMessageFilter
 
     private int AddMessageRow(MailSummary mail, int? insertAt = null)
     {
+        var row = CreateMessageRow(mail);
+        if (insertAt is { } position && position < messages.Rows.Count)
+        {
+            messages.Rows.Insert(position, row);
+            return position;
+        }
+        return messages.Rows.Add(row);
+    }
+
+    private DataGridViewRow CreateMessageRow(MailSummary mail)
+    {
+        var row = new MessageRow();
+        row.CreateCells(messages);
+        UpdateMessageRow(row, mail);
+        return row;
+    }
+
+    private void UpdateMessageRow(DataGridViewRow row, MailSummary mail)
+    {
         string correspondents = GridCorrespondents(mail);
         object[] values = [mail.Read, mail.Star, mail.Attachments, GridSubject(mail),
             correspondents, mail.Date.ToString(DateFormat)];
-        int index;
-        if (insertAt is { } position && position < messages.Rows.Count)
-        {
-            messages.Rows.Insert(position, values);
-            index = position;
-        }
-        else
-        {
-            index = messages.Rows.Add(values);
-        }
-        var row = messages.Rows[index];
         row.Tag = mail;
+        for (int index = 0; index < values.Length; index++)
+            if (!Equals(row.Cells[index].Value, values[index]))
+                row.Cells[index].Value = values[index];
         row.Cells[4].ToolTipText = correspondents;
-        row.DefaultCellStyle.Font = mail.Read ? null : unreadFont;
-        return index;
+        var font = mail.Read ? null : unreadFont;
+        if (row.DefaultCellStyle.Font != font)
+            row.DefaultCellStyle.Font = font;
     }
 
     private static string GridSubject(MailSummary mail) =>
@@ -1972,14 +2030,15 @@ public partial class MailForm : Form, IMessageFilter
         if (rebuildingRows)
             return;
 
-        if (messages.SelectedRows.Count > 0)
+        int selectedCount = messages.SelectedRows.Count;
+        if (selectedCount > 0)
         {
             openedEml = null;
             openedEmlPath = null;
-            UpdateMessageSelectionCount();
             ++emlOpenVersion;
         }
-        selectionMade = messages.SelectedRows.Count > 0;
+        selectionMade = selectedCount > 0;
+        UpdateMessageSelectionCount();
         var id = SelectedMessage?.Id;
         if (id == selectedMessageId)
             return;
@@ -2018,18 +2077,7 @@ public partial class MailForm : Form, IMessageFilter
         moveMail.Enabled = deleteMail.Enabled = mailbox is not null;
 
         previewSubject.Text = mail.Subject;
-        var details = new List<string>();
-        if (mail.HasPreviewHeaders)
-        {
-            details.Add($"From: {mail.FromAddress}");
-            details.Add($"To: {mail.ToAddresses}");
-            if (mail.CcAddresses.Length > 0)
-                details.Add($"Cc: {mail.CcAddresses}");
-        }
-        details.Add(mail.Date.ToString(DateFormat));
-        if (mail.Attachments)
-            details.Add("Has attachments");
-        previewDetails.Text = string.Join("  ·  ", details);
+        previewDetails.Text = MessagePreviewDetails(mail);
         if (mail.Attachments && !showingCachedFolder)
             ShowPreviewAttachmentsLoading();
 
@@ -2111,6 +2159,22 @@ public partial class MailForm : Form, IMessageFilter
             if (ReferenceEquals(previewLoad, load))
                 previewLoad = null;
         }
+    }
+
+    private static string MessagePreviewDetails(MailSummary mail)
+    {
+        var details = new List<string>();
+        if (mail.HasPreviewHeaders)
+        {
+            details.Add($"From: {mail.FromAddress}");
+            details.Add($"To: {mail.ToAddresses}");
+            if (mail.CcAddresses.Length > 0)
+                details.Add($"Cc: {mail.CcAddresses}");
+        }
+        details.Add(mail.Date.ToString(DateFormat));
+        if (mail.Attachments)
+            details.Add("Has attachments");
+        return string.Join("  ·  ", details);
     }
 
     private void DisplayMessageBody(MailSummary mail, MailContent content)

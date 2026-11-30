@@ -752,7 +752,7 @@ internal sealed class LocalDatabase(string path)
         return labels;
     }
 
-    public void SaveFolderCache(Guid account, string folder, string connectionKey, IReadOnlyList<MailSummary> summaries,
+    public bool SaveFolderCache(Guid account, string folder, string connectionKey, IReadOnlyList<MailSummary> summaries,
         bool onlyIfUnchanged = false, string? expectedRevision = null)
     {
         var newest = summaries.OrderByDescending(summary => summary.Date).Take(FolderCacheLimit)
@@ -778,7 +778,8 @@ internal sealed class LocalDatabase(string path)
         command.Parameters.AddWithValue("$expectedRevision", (object?)expectedRevision ?? DBNull.Value);
         using var transaction = connection.BeginTransaction();
         command.Transaction = transaction;
-        if (command.ExecuteNonQuery() > 0)
+        bool saved = command.ExecuteNonQuery() > 0;
+        if (saved)
         {
             command.CommandText = """
                 DELETE FROM message_body_cache
@@ -790,6 +791,7 @@ internal sealed class LocalDatabase(string path)
             command.ExecuteNonQuery();
         }
         transaction.Commit();
+        return saved;
     }
 
     public void MarkCachedMessagesRead(Guid account, string folder, string connectionKey, IReadOnlyCollection<Guid> ids)

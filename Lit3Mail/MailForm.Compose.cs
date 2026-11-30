@@ -102,7 +102,10 @@ public partial class MailForm
         public bool ShowQuoteImages;
     }
 
-    private readonly ComposeSession composeSession = new();
+    private ComposeSession composeSession = new();
+    private readonly HashSet<ComposeSession> sendingSessions = [];
+    private readonly SemaphoreSlim sendGate = new(1, 1);
+    private readonly Queue<(ComposeDraft Draft, ComposeSession Session, string Failure)> failedSends = new();
 
     private void InitializeCompose(Font headingFont, ToolTip hints)
     {
@@ -263,11 +266,19 @@ public partial class MailForm
         (draft with { Files = baseline.Files }) == baseline && draft.Files.SequenceEqual(baseline.Files);
 
     private bool HasUnsavedDrafts() =>
-        composeSession.Baseline is { } baseline && !SameDraft(CaptureDraft(), baseline);
+        failedSends.Count > 0 || composeSession.Baseline is { } baseline && !SameDraft(CaptureDraft(), baseline);
 
-    private bool ConfirmDiscardDrafts() => ThemedPopup.Show(ComposeDialogOwner,
-        "Discard unsaved draft changes?", "Unsaved drafts", MessageBoxButtons.YesNo,
-        MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+    private bool ConfirmDiscardDrafts()
+    {
+        string question = failedSends.Count > 0
+            ? $"Discard unsaved draft changes and {failedSends.Count} unsaved {(failedSends.Count == 1 ? "draft from a failed send" : "drafts from failed sends")}?"
+            : "Discard unsaved draft changes?";
+        if (ThemedPopup.Show(ComposeDialogOwner, question, "Unsaved drafts", MessageBoxButtons.YesNo,
+                MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            return false;
+        failedSends.Clear();
+        return true;
+    }
 
     private void RestoreDraft(ComposeDraft draft)
     {
@@ -318,6 +329,8 @@ public partial class MailForm
             if (wasVisible)
                 newEmail.Focus();
         }
+        if (failedSends.Count > 0)
+            this.PostIfHandleAvailable(ReopenFailedCompose);
     }
 
     private void ReplaceSignature(MailAccount sender)
@@ -461,10 +474,14 @@ public partial class MailForm
         composeBody.Select(0, 0);
     }
 
-    private async Task OpenResponseAsync(bool isReply, bool includeOtherRecipients = false)
+    private async Task OpenResponseAsync(bool isReply, bool includeOtherRecipients = false,
+        FolderEntry? originFolder = null, MailSummary? originMail = null, MailContent? originContent = null,
+        bool? allowImages = null)
     {
-        if (FocusComposeWindow() || composeSession.OperationPending || SelectedFolder is not { } folder || SelectedMessage is not { } mail ||
-            previewContent is not { } content)
+        var folder = originFolder ?? SelectedFolder;
+        var mail = originMail ?? SelectedMessage;
+        var content = originContent ?? previewContent;
+        if (FocusComposeWindow() || composeSession.OperationPending || folder is null || mail is null || content is null)
             return;
 
         (composeTo.Text, composeCc.Text) = includeOtherRecipients
@@ -488,8 +505,8 @@ public partial class MailForm
         SetComposeBody(folder.Account,
             $"{ComposeHtmlQuote.OriginalHeader}\r\n{addressLines}"
             + $"Date: {mail.Date.ToString(DateFormat)}\r\nSubject: {mail.Subject}\r\n\r\n", quotedContent,
-            includeQuotedImages: ShouldShowRemoteContent(mail.Id));
-        composeSession.ShowQuoteImages = imagePermission == mail.Id;
+            includeQuotedImages: allowImages ?? ShouldShowRemoteContent(mail.Id));
+        composeSession.ShowQuoteImages = allowImages ?? (imagePermission == mail.Id);
         if (folder.Folder is { } sourceFolder)
             composeSession.Response = new(folder.Account.Id, folder.Account.ConnectionKey(), sourceFolder, mail.Id, isReply, isReply ? mail.ReplyThread : null);
 
@@ -509,18 +526,19 @@ public partial class MailForm
             CloseCompose();
     }
 
-    private async Task<bool> SaveDraftLocallyAsync(ComposeDraft snapshot)
+    private async Task<bool> SaveDraftLocallyAsync(ComposeDraft snapshot, ComposeSession? session = null)
     {
         if (database is null)
             return false;
 
-        var id = composeSession.EditingLocalDraft ?? Guid.NewGuid();
+        session ??= composeSession;
+        var id = session.EditingLocalDraft ?? Guid.NewGuid();
         var editor = new DraftEditorState(snapshot.To, snapshot.Cc, snapshot.Bcc, snapshot.ReplyTo,
             snapshot.Subject, snapshot.UsesDefaultReplyTo, snapshot.BodyRtf, snapshot.Signature, snapshot.HtmlQuote,
             snapshot.Response);
         var sender = snapshot.Sender;
-        var link = composeSession.LocalDraftServerLink;
-        if (sender is not null && composeSession.EditingServerDraft is { } serverDraft && ReferenceEquals(serverDraft.Account, sender))
+        var link = session.LocalDraftServerLink;
+        if (sender is not null && session.EditingServerDraft is { } serverDraft && ReferenceEquals(serverDraft.Account, sender))
             link = (sender.Id, serverDraft.Id, sender.ConnectionKey());
         if (link is { } previous && (sender?.Id != previous.SenderId || sender.ConnectionKey() != previous.ConnectionKey))
             link = null;
@@ -538,9 +556,9 @@ public partial class MailForm
         }
     }
 
-    private async Task RemoveLocalDraftAfterServerSuccessAsync()
+    private async Task RemoveLocalDraftAfterServerSuccessAsync(ComposeSession? session = null)
     {
-        if (composeSession.EditingLocalDraft is not { } id || database is null)
+        if ((session ?? composeSession).EditingLocalDraft is not { } id || database is null)
             return;
         try
         {
@@ -568,6 +586,14 @@ public partial class MailForm
 
     private void ReopenFailedCompose()
     {
+        if (backgroundShutdown || settingsPage.Visible || composeWindow is { Visible: true } || composeSession.OperationPending)
+            return;
+        if (composeSession.OperationFailure is null && failedSends.TryDequeue(out var failed))
+        {
+            composeSession = failed.Session;
+            RestoreDraft(failed.Draft);
+            composeSession.OperationFailure = failed.Failure;
+        }
         if (backgroundShutdown || composeSession.OperationFailure is not { } failure)
             return;
         composeSession.OperationFailure = null;
@@ -653,9 +679,18 @@ public partial class MailForm
         var sourceDraft = composeSession.EditingServerDraft;
         var originalMessage = composeSession.Response;
         var sentFolder = new FolderEntry(sender, "Sent");
+        var session = composeSession;
+        var snapshot = CaptureDraft();
+        string from = sender.Email.Trim();
+        string connectionKey = sender.ConnectionKey();
+        var preparedContent = GetComposeMessageContentAsync();
         BeginComposeOperation(SendingMailStatus);
+        sendingSessions.Add(session);
+        composeSession = new ComposeSession();
+        FinishCompose();
         await Task.Yield();
 
+        bool showRemainingSends = false;
         try
         {
             if (IsDisposed || Disposing)
@@ -665,43 +700,36 @@ public partial class MailForm
             MailContent content;
             try
             {
-                string from = sender.Email.Trim();
-                (content, _) = await GetComposeMessageContentAsync();
-                sent = await mailbox.SendAsync(new(from, replyTo, recipient, cc,
-                    subject.Length == 0 ? "(No subject)" : subject, content.Body, content.Html, content.InlineImages,
-                    Bcc: bcc, Files: composeFiles.ToArray(), Thread: originalMessage?.Thread), mailboxLifetime.Token);
+                (content, _) = await preparedContent;
+                await sendGate.WaitAsync(mailboxLifetime.Token);
+                try
+                {
+                    sent = await mailbox.SendAsync(new(from, replyTo, recipient, cc,
+                        subject.Length == 0 ? "(No subject)" : subject, content.Body, content.Html, content.InlineImages,
+                        Bcc: bcc, Files: snapshot.Files, Thread: originalMessage?.Thread), mailboxLifetime.Token);
+                }
+                finally { sendGate.Release(); }
             }
             catch (OperationCanceledException) when (mailboxLifetime.IsCancellationRequested)
             {
-                if (backgroundShutdown)
-                    await SaveDraftLocallyAsync(CaptureDraft());
+                await PreserveFailedSendAsync("Sending was interrupted.");
                 return;
             }
             catch (Exception error)
             {
-                if (backgroundShutdown)
-                {
-                    await SaveDraftLocallyAsync(CaptureDraft());
-                    return;
-                }
-                if (!IsDisposed)
-                {
-                    composeSession.OperationFailure = $"{MailOperationError(error, "Could not confirm delivery.")} " +
-                        "Nothing was queued. Save a draft or check Sent before retrying.";
-                    ShowComposeOperationStatus(composeSession.OperationFailure, persistent: true);
-                }
+                await PreserveFailedSendAsync(MailOperationError(error, "Could not confirm delivery."));
                 return;
             }
 
             if (IsDisposed)
                 return;
-            await RemoveLocalDraftAfterServerSuccessAsync();
+            await RemoveLocalDraftAfterServerSuccessAsync(session);
             if (IsDisposed)
                 return;
 
-            if (ReferenceEquals(sender.Mailbox, mailbox))
+            if (ReferenceEquals(sender.Mailbox, mailbox) && sender.ConnectionKey() == connectionKey)
             {
-                string key = sender.ConnectionKey();
+                string key = connectionKey;
                 await Task.Run(() =>
                 {
                     CacheRecipientAddresses(sender.Id, key, recipient, cc, bcc);
@@ -713,8 +741,8 @@ public partial class MailForm
                 sender.CountsUpdatedAt = default;
             }
 
-            FinishCompose();
             ShowComposeOperationStatus(sent.Warning ?? "Mail sent.", persistent: sent.Warning is not null);
+            showRemainingSends = sent.Warning is null;
             if (originalMessage is { MessageId: var originalId } && originalId != Guid.Empty)
                 responseFlagCompletion = Task.WhenAll(responseFlagCompletion, MarkOriginalResponseAsync(originalMessage));
             if (SelectedFolder == sentFolder && ReferenceEquals(sender.Mailbox, mailbox))
@@ -742,9 +770,30 @@ public partial class MailForm
         }
         finally
         {
-            composeSession.OperationPending = false;
+            session.OperationPending = false;
+            sendingSessions.Remove(session);
+            if (!IsDisposed && sendingSessions.Count > 0 && !composeSession.OperationPending && showRemainingSends)
+                ShowComposeOperationStatus(sendingSessions.Count == 1 ? SendingMailStatus :
+                    $"Sending {sendingSessions.Count} emails...", inProgress: true);
             if (!IsDisposed && !settingsPage.Visible)
                 ReopenFailedCompose();
+        }
+
+        async Task PreserveFailedSendAsync(string reason)
+        {
+            if (IsDisposed)
+                return;
+            string failure = $"{reason} Check Sent before retrying.";
+            bool editorBusy = composeWindow is { Visible: true } || composeSession.OperationPending || settingsPage.Visible;
+            if ((backgroundShutdown || editorBusy) && await SaveDraftLocallyAsync(snapshot, session))
+            {
+                if (!backgroundShutdown)
+                    ShowComposeOperationStatus($"{subject}: {failure} A copy was saved in Local Drafts.", persistent: true);
+                return;
+            }
+            failedSends.Enqueue((snapshot, session, failure));
+            if (!backgroundShutdown)
+                ShowComposeOperationStatus($"{subject}: {failure} Your draft has been kept.", persistent: true);
         }
     }
 
@@ -767,6 +816,11 @@ public partial class MailForm
         {
             if (await ChooseLocalDraftAsync(database) is not { } id)
                 return;
+            if (sendingSessions.Any(session => session.EditingLocalDraft == id))
+            {
+                ThemedPopup.Show(this, "This draft is currently being sent.", Text);
+                return;
+            }
             var draft = await Task.Run(() => database.LoadLocalDraft(id));
             if (IsDisposed || settingsPage.Visible || composePage.Visible || composeSession.OperationPending)
                 return;
@@ -810,6 +864,12 @@ public partial class MailForm
         if (FocusComposeWindow() || composeSession.LoadingDraft || composeSession.OperationPending || showingCachedFolder || SelectedMessage is not { } summary ||
             SelectedFolder is not { Folder: "Drafts", Account.Mailbox: { } mailbox } folder)
             return;
+        if (sendingSessions.Any(session => session.EditingServerDraft is { } draft &&
+            ReferenceEquals(draft.Mailbox, mailbox) && draft.Id == summary.Id))
+        {
+            ThemedPopup.Show(this, "This draft is currently being sent.", Text);
+            return;
+        }
         composeSession.LoadingDraft = true;
         editDraft.Enabled = false;
         try
