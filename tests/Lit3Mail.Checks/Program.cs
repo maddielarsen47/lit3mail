@@ -33,15 +33,30 @@ internal static class Program
         string root = Directory.CreateTempSubdirectory("Lit3Mail-checks-").FullName;
         try
         {
+            if (args is ["--dialog-check"])
+            {
+                CheckDialogStyling();
+                return 0;
+            }
             if (args is ["--preview-check"])
             {
                 CheckHtmlRendering(root);
                 return 0;
             }
+            CheckMessageRemovalRecovery().GetAwaiter().GetResult();
+            CheckDraftSaveRecovery().GetAwaiter().GetResult();
+            CheckSentCopyRecovery().GetAwaiter().GetResult();
+            CheckExactSearch();
+            CheckSearchFilters(Path.Combine(root, "search-filters"));
+            CheckReminderActions();
             CheckCache();
+            CheckWindowChrome();
             CheckPlainTextPadding();
             CheckDatabase(Path.Combine(root, "database"));
             CheckPasswordControls(Path.Combine(root, "passwords"));
+            CheckAutomaticDrafts(Path.Combine(root, "automatic-drafts"));
+            CheckSearchRefreshSelection(Path.Combine(root, "search-selection"));
+            CheckDialogStyling();
             CheckUpdater(Path.Combine(root, "update space ' $literal"));
             CheckDesktopShell(root);
             CheckHtmlRendering(root);
@@ -60,6 +75,338 @@ internal static class Program
     {
         if (!condition) throw new Exception(message);
         Console.WriteLine("PASS " + message);
+    }
+
+    private static void CheckDialogStyling()
+    {
+        bool? original = ThemedPopup.UseDarkTheme;
+        try
+        {
+            ThemedPopup.UseDarkTheme = true;
+            using var guide = new SearchHelpWindow();
+            guide.Opacity = 0;
+            guide.Show();
+            Application.DoEvents();
+            guide.PerformLayout();
+            var viewport = guide.Controls.OfType<Panel>().Single(panel => panel.AutoScroll);
+            var content = viewport.Controls.OfType<TableLayoutPanel>().Single();
+            Check(content.Bottom + viewport.Padding.Bottom <= viewport.ClientSize.Height,
+                "Search guide content fits its default window without clipping the final instructions");
+            var close = guide.AcceptButton as Button;
+            Check(close is { FlatStyle: FlatStyle.Flat, UseVisualStyleBackColor: false } &&
+                close.FlatAppearance.MouseDownBackColor == close.FlatAppearance.MouseOverBackColor,
+                "Search guide buttons use the app's flat style and hover colors");
+            using (var bitmap = new Bitmap(guide.Width, guide.Height))
+            {
+                guide.DrawToBitmap(bitmap, new Rectangle(Point.Empty, guide.Size));
+                bitmap.Save(Path.Combine(AppContext.BaseDirectory, "search-guide-dark.png"));
+            }
+            Color darkBackground = close!.BackColor;
+            ThemedPopup.UseDarkTheme = false;
+            WindowChromeTheme.Apply(guide, false);
+            Check(close.FlatStyle == FlatStyle.Flat && close.BackColor != darkBackground && close.BackColor == Color.FromArgb(239, 244, 251),
+                "Open popup buttons switch to the same light palette as the main app");
+            using var confirmation = new Form();
+            var buttons = new FlowLayoutPanel();
+            buttons.Controls.AddRange([new Button { Text = "Yes" }, new Button { Text = "No" }, new Button { Text = "Cancel" }]);
+            confirmation.Controls.Add(buttons);
+            ThemedPopup.ApplyTo(confirmation);
+            Check(buttons.Controls.OfType<Button>().All(button => button.FlatStyle == FlatStyle.Flat && !button.UseVisualStyleBackColor),
+                "All confirmation choices receive matching app button styling in light theme");
+        }
+        finally { ThemedPopup.UseDarkTheme = original; }
+    }
+
+    private static void CheckSearchRefreshSelection(string folder)
+    {
+        Directory.CreateDirectory(folder);
+        using var store = new LocalDatabase(Path.Combine(folder, "selection.db"));
+        using var form = new MailForm(store);
+        var grid = (DataGridView)typeof(MailForm).GetField("messages", Instance)!.GetValue(form)!;
+        var render = typeof(MailForm).GetMethod("RenderFolder", Instance)!;
+        var selected = new MailSummary(Guid.NewGuid(), "Inbox", false, false, false, "Matching email", "", DateTime.Now, "", "", "", "");
+        var removed = selected with { Id = Guid.NewGuid(), Subject = "No longer matches", Date = selected.Date.AddDays(-1) };
+        var added = selected with { Id = Guid.NewGuid(), Subject = "New server result", Date = selected.Date.AddDays(1) };
+        render.Invoke(form, new object?[] { new[] { selected, removed }, selected, true, false });
+        var selectedRow = grid.SelectedRows.Cast<DataGridViewRow>().Single();
+        var selectedCell = grid.CurrentCell;
+        int removedRows = 0;
+        grid.RowsRemoved += (_, args) => removedRows += args.RowCount;
+        var previewBody = (RichTextBox)typeof(MailForm).GetField("previewBody", Instance)!.GetValue(form)!;
+        previewBody.Text = "Keep the current preview visible";
+        int previewRequest = (int)typeof(MailForm).GetField("previewRequest", Instance)!.GetValue(form)!;
+        render.Invoke(form, new object?[] { new[] { added, selected with { Star = true } }, selected, true, true });
+        Check(removedRows == 1 && ReferenceEquals(grid.SelectedRows.Cast<DataGridViewRow>().Single(), selectedRow) &&
+            ReferenceEquals(grid.CurrentCell, selectedCell), "Server search reconciliation retains the selected row and current cell without clearing the grid");
+        Check(grid.Rows.Count == 2 && ((MailSummary)selectedRow.Tag!).Star &&
+            previewBody.Text == "Keep the current preview visible" && (int)typeof(MailForm).GetField("previewRequest", Instance)!.GetValue(form)! == previewRequest,
+            "Server search reconciliation updates metadata and results without resetting the preview");
+        render.Invoke(form, new object?[] { new[] { added }, selected, true, true });
+        Check(grid.SelectedRows.Count == 0, "A selected email removed from server results is no longer selected");
+    }
+
+    private static void CheckAutomaticDrafts(string folder)
+    {
+        Directory.CreateDirectory(folder);
+        using var store = new LocalDatabase(Path.Combine(folder, "drafts.db"));
+        using var form = new MailForm(store);
+        using var host = new Form { Opacity = 0, ShowInTaskbar = false };
+        object Field(string name) => typeof(MailForm).GetField(name, Instance)!.GetValue(form)!;
+        var session = Field("composeSession");
+        var page = (Control)Field("composePage");
+        host.Controls.Add(page);
+        page.Visible = true;
+        typeof(MailForm).GetField("composeWindow", Instance)!.SetValue(form, host);
+        var capture = typeof(MailForm).GetMethod("CaptureDraft", Instance)!;
+        session.GetType().GetField("Baseline", Instance)!.SetValue(session, capture.Invoke(form, null));
+        var autoSave = typeof(MailForm).GetMethod("AutoSaveComposeAsync", Instance)!;
+        Task<bool> Save() => (Task<bool>)autoSave.Invoke(form, null)!;
+        Exception? failure = null;
+        bool ran = false;
+        host.Shown += async (_, _) =>
+        {
+            if (ran) return;
+            ran = true;
+            try
+            {
+                var initial = capture.Invoke(form, null);
+                session.GetType().GetField("Baseline", Instance)!.SetValue(session, initial);
+                session.GetType().GetField("CloseBaseline", Instance)!.SetValue(session, initial);
+                Check(await Save() && store.CountLocalDrafts() == 0, "Automatic saving skips an untouched blank compose window");
+                ((TextBox)Field("composeTo")).Text = "unfinished@";
+                ((TextBox)Field("composeBcc")).Text = "private@example.test";
+                ((TextBox)Field("composeSubject")).Text = "Working draft";
+                ((MailBodyEditor)Field("composeBody")).SetPlainText("Text still being edited");
+                ((List<MailFileAttachment>)Field("composeFiles")).Add(new("notes.txt", "text/plain", [1, 2, 3]));
+                Check(await Save() && store.CountLocalDrafts() == 1, "Automatic saving preserves incomplete drafts without recipient validation");
+                Guid id = store.ListLocalDrafts().Single().Id;
+                var draft = store.LoadLocalDraft(id)!;
+                Check(draft.Editor.To == "unfinished@" && draft.Editor.Bcc == "private@example.test" &&
+                    draft.Editor.BodyRtf.Contains("Text still being edited") && draft.Files.Single().Bytes.SequenceEqual(new byte[] { 1, 2, 3 }),
+                    "Automatic drafts retain body formatting, private recipients and attachments");
+                ((TextBox)Field("composeSubject")).Text = "Updated working draft";
+                Check(await Save() && store.CountLocalDrafts() == 1 && store.ListLocalDrafts().Single().Id == id &&
+                    store.LoadLocalDraft(id)!.Editor.Subject == "Updated working draft", "Repeated automatic saves update one stable local draft");
+                Check((bool)typeof(MailForm).GetMethod("NeedsComposeCloseDecision", Instance)!.Invoke(form, null)!,
+                    "An automatically saved draft still requires a Save or Discard decision when closing");
+                ((TextBox)Field("composeSubject")).Text = "Last edit before discard";
+                var discardSave = Save();
+                var discard = (Task<bool>)typeof(MailForm).GetMethod("DiscardLocalComposeDraftAsync", Instance)!.Invoke(form, [session])!;
+                await discardSave;
+                Check(await discard && store.CountLocalDrafts() == 0,
+                    "Discard waits for an active automatic save and deletes its local draft");
+                ((TextBox)Field("composeSubject")).Text = "Last edit before send";
+                var saving = Save();
+                var remove = (Task)typeof(MailForm).GetMethod("RemoveLocalDraftAfterServerSuccessAsync", Instance)!.Invoke(form, [session])!;
+                await saving;
+                await remove;
+                Check(store.CountLocalDrafts() == 0, "Server success removes the automatic draft after any pending local write");
+                ((TextBox)Field("composeSubject")).Text = "Server save unavailable";
+                var saveOnClose = (Task)typeof(MailForm).GetMethod("SaveComposeDraftAsync", Instance)!.Invoke(form, [false])!;
+                await saveOnClose;
+                Check(host.Visible && store.CountLocalDrafts() == 1 && ((TextBox)Field("composeSubject")).Text == "Server save unavailable",
+                    "Save-on-close keeps the local draft and editor open when a server save is unavailable");
+            }
+            catch (Exception error) { failure = error; }
+            finally { host.Close(); }
+        };
+        Application.Run(host);
+        if (failure is not null)
+            throw new Exception("Automatic draft checks failed", failure);
+    }
+
+    private static async Task CheckMessageRemovalRecovery()
+    {
+        int writes = 0, confirmations = 0;
+        var result = await ServerMailbox.CompleteMessageRemovalAsync(_ =>
+        {
+            writes++;
+            return Task.FromException<MessageMoveResult>(new IOException("Lost MOVE response"));
+        }, _ => { confirmations++; return Task.FromResult(true); }, CancellationToken.None);
+        Check(writes == 1 && confirmations == 1 && result.DestinationIds is null,
+            "A delete confirmed absent from its source succeeds without repeating the server move");
+        var success = new MessageMoveResult(true);
+        confirmations = 0;
+        result = await ServerMailbox.CompleteMessageRemovalAsync(_ => Task.FromResult(success),
+            _ => { confirmations++; return Task.FromResult(true); }, CancellationToken.None);
+        Check(ReferenceEquals(result, success) && confirmations == 0, "Acknowledged message removal does not need an extra server check");
+        var original = new IOException("Move failed");
+        bool retainedFailure = false;
+        try
+        {
+            await ServerMailbox.CompleteMessageRemovalAsync(_ => Task.FromException<MessageMoveResult>(original),
+                _ => Task.FromResult(false), CancellationToken.None);
+        }
+        catch (IOException error) { retainedFailure = ReferenceEquals(error, original); }
+        Check(retainedFailure, "Deletion still reports the original error when messages remain in the source folder");
+        retainedFailure = false;
+        try
+        {
+            await ServerMailbox.CompleteMessageRemovalAsync(_ => Task.FromException<MessageMoveResult>(original),
+                _ => Task.FromException<bool>(new IOException("Confirmation unavailable")), CancellationToken.None);
+        }
+        catch (IOException error) { retainedFailure = ReferenceEquals(error, original); }
+        Check(retainedFailure, "An unavailable confirmation does not turn a failed deletion into false success");
+    }
+
+    private static async Task CheckDraftSaveRecovery()
+    {
+        var summary = new MailSummary(Guid.NewGuid(), "Drafts", false, false, false, "Draft", "", DateTime.Now, "", "", "", "");
+        var confirmed = new DraftSaveResult(summary, true);
+        var attempts = new List<bool>();
+        var result = await ServerMailbox.CompleteDraftSaveAsync((append, _) =>
+        {
+            attempts.Add(append);
+            return append ? Task.FromException<DraftSaveResult>(new IOException("Lost APPEND response")) : Task.FromResult(confirmed);
+        }, CancellationToken.None);
+        Check(ReferenceEquals(result, confirmed) && attempts.SequenceEqual([true, false]) && !result.Summary!.Read,
+            "Uncertain draft save confirms the unread server copy without appending twice or falling back locally");
+        attempts.Clear();
+        var accepted = new DraftSaveResult(null, true, "Draft saved but not located yet");
+        result = await ServerMailbox.CompleteDraftSaveAsync((append, _) =>
+        {
+            attempts.Add(append);
+            return append ? Task.FromResult(accepted) : Task.FromException<DraftSaveResult>(new IOException("Lookup unavailable"));
+        }, CancellationToken.None);
+        Check(ReferenceEquals(result, accepted) && attempts.SequenceEqual([true, false]),
+            "An acknowledged server save stays successful when follow-up lookup fails");
+        result = await ServerMailbox.CompleteDraftSaveAsync((append, _) => Task.FromResult(append ? accepted : new DraftSaveResult(summary)), CancellationToken.None);
+        Check(result.Replaced && result.Summary == summary,
+            "Draft confirmation preserves successful replacement of the previous server draft");
+        attempts.Clear();
+        bool failed = false;
+        try
+        {
+            await ServerMailbox.CompleteDraftSaveAsync((append, _) =>
+            {
+                attempts.Add(append);
+                return Task.FromException<DraftSaveResult>(new IOException("Server unavailable"));
+            }, CancellationToken.None);
+        }
+        catch (IOException) { failed = true; }
+        Check(failed && attempts.SequenceEqual([true, false]),
+            "Unconfirmed draft saves still allow the caller to preserve a local fallback");
+    }
+
+    private static async Task CheckSentCopyRecovery()
+    {
+        var attempts = new List<bool>();
+        var confirmed = new SentMailResult(null);
+        var result = await ServerMailbox.CompleteSentCopyAsync((append, _) =>
+        {
+            attempts.Add(append);
+            return append ? Task.FromException<SentMailResult>(new IOException("Lost APPEND response")) : Task.FromResult(confirmed);
+        }, CancellationToken.None);
+        Check(ReferenceEquals(result, confirmed) && attempts.SequenceEqual([true, false]),
+            "Uncertain Sent filing reconnects for confirmation without appending another copy");
+        attempts.Clear();
+        result = await ServerMailbox.CompleteSentCopyAsync((append, _) =>
+        {
+            attempts.Add(append);
+            return Task.FromException<SentMailResult>(new IOException("Server unavailable"));
+        }, CancellationToken.None);
+        Check(attempts.SequenceEqual([true, false]) && result.Warning?.Contains("do not resend") == true,
+            "Sent filing failures remain warnings after SMTP success and explain not to resend");
+        using var cancellation = new CancellationTokenSource();
+        attempts.Clear();
+        result = await ServerMailbox.CompleteSentCopyAsync((append, _) =>
+        {
+            attempts.Add(append);
+            cancellation.Cancel();
+            return Task.FromCanceled<SentMailResult>(cancellation.Token);
+        }, cancellation.Token);
+        Check(attempts.SequenceEqual([true]) && result.Warning is not null,
+            "Shutdown cancels Sent confirmation without retrying a write or failing the sent email");
+    }
+
+    private static void CheckSearchFilters(string folder)
+    {
+        Directory.CreateDirectory(folder);
+        using var store = new LocalDatabase(Path.Combine(folder, "search.db"));
+        store.LoadAccounts();
+        var account = Guid.NewGuid();
+        store.SaveAccounts([new AccountSettings(account, "Alex", "alex@example.com", "", "", "",
+            "imap.example.test", 993, "alex", false, "smtp.example.test", 465, "alex", false,
+            true, 0, "Alex", true, true, true, true, false)], []);
+        var exact = new MailSummary(Guid.NewGuid(), "Sent", true, false, false, "Re: Project update", "Sam",
+            new DateTime(2026, 11, 15), "alex@example.com", "sam@example.com", "other@example.com", "reply@example.com");
+        var bodyOnly = exact with { Id = Guid.NewGuid(), Subject = "Something else" };
+        var differentSender = exact with { Id = Guid.NewGuid(), FromAddress = "someone@example.com" };
+        var earlier = exact with { Id = Guid.NewGuid(), Date = new DateTime(2026, 10, 31) };
+        var later = exact with { Id = Guid.NewGuid(), Date = new DateTime(2026, 12, 1) };
+        store.SaveFolderCache(account, "Sent", "search", [exact, bodyOnly, differentSender, earlier, later]);
+        store.SaveMessageBody(account, "Sent", "search", bodyOnly.Id, new MailContent("Project update"));
+        var ids = store.SearchFolderCache(account, "Sent", "search",
+            "from:alex@example.com to:sam@example.com subject:\"Project update\" after:2026-11-01 before:2026-12-01", CancellationToken.None);
+        Check(ids.Select(mail => mail.Id).SequenceEqual([exact.Id]), "Combined sender, recipient, exact subject and dates match only qualifying cached emails");
+        Check(store.SearchFolderCache(account, "Sent", "search", "\"Project update\"", CancellationToken.None).Any(mail => mail.Id == bodyOnly.Id),
+            "General phrase search can match the body while subject filters cannot");
+        var dates = MailSearch.Parse("date:2026-11-01..2026-11-30");
+        Check(dates.MatchesHeaders(exact with { Date = new DateTime(2026, 11, 1) }) &&
+            dates.MatchesHeaders(exact with { Date = new DateTime(2026, 11, 30, 23, 59, 59) }) && !dates.MatchesHeaders(later),
+            "Date ranges include both endpoint days and exclude later mail");
+        Check(MailSearch.Parse("date:2026-11-15").MatchesHeaders(exact) &&
+            !MailSearch.Parse("before:2026-11-15").MatchesHeaders(exact) && MailSearch.Parse("after:2026-11-15").MatchesHeaders(exact),
+            "Single-day, inclusive after and exclusive before filters use displayed calendar dates");
+        Check(!MailSearch.Parse("date:2026-02-30").Valid && !MailSearch.Parse("date:2026-12-01..2026-11-01").Valid &&
+            !MailSearch.Parse("subject:\"unfinished").Valid && MailSearch.Parse("date:2024-02-29").Valid,
+            "Invalid dates, reversed ranges and incomplete quotes are rejected safely");
+        const string subject = "Re: \"Quoted subject\" and \\ folder";
+        var shortcut = MailSearch.Parse("subject:" + MailSearch.Quote(subject));
+        Check(shortcut.Terms.Single() == new MailSearch.Term("subject", subject, true),
+            "Sent shortcut safely quotes subjects containing quotes and backslashes");
+        var toggled = MailSearch.Parse(MailSearch.ToggleExact("subject:\"Project update\" date:2026-11-01..2026-11-30"));
+        Check(toggled.Valid && toggled.Terms.All(term => term.Field == "subject") && toggled.Dates.Count == 1,
+            "Exact toggle preserves field scope and date ranges");
+        Check(MailSearch.Parse("https://example.test").Terms.Single().Field == "", "Unrecognized prefixes remain ordinary search text");
+    }
+
+    private static void CheckExactSearch()
+    {
+        var mail = new MailSummary(Guid.NewGuid(), "Sent", true, false, false, "Re: Project Alpha 42", "", DateTime.Now, "", "", "", "");
+        Check(MailSearch.MissingHeaderTerms(mail, ["project alpha 42"]).Length == 0,
+            "Exact search matches a contiguous subject phrase regardless of case");
+        var missing = MailSearch.MissingHeaderTerms(mail with { Subject = "Project 42 Alpha" }, ["Project Alpha 42"]);
+        Check(missing.Length == 1 && !MailSearch.BodyMatches("Project and Alpha and 42", missing),
+            "Exact search rejects server results containing only separate or reordered words");
+        Check(MailSearch.BodyMatches("The subject was Project Alpha 42 yesterday.", missing),
+            "Exact search retains literal phrase matches in decoded body text");
+        Check(!MailSearch.BodyMatches("Project Alpha 420", ["Project-Alpha 42"]),
+            "Exact search preserves punctuation rather than accepting server tokenization");
+    }
+
+    private static void CheckReminderActions()
+    {
+        var account = Guid.NewGuid();
+        var message = Guid.NewGuid();
+        string open = MailReminderArguments.Create(account, message);
+        string read = MailReminderArguments.Create(account, message, markAsRead: true);
+        Check(!MailReminderArguments.IsMarkAsRead(open) && MailReminderArguments.IsMarkAsRead(read), "Reminder actions distinguish opening from marking as read");
+        Check(MailReminderArguments.Parse(read) == (account, message), "Mark as read preserves the target email");
+        var create = typeof(MailForm).GetMethod("CreateMailReminder", BindingFlags.Static | BindingFlags.NonPublic)!;
+        var toast = System.Xml.Linq.XElement.Parse((string)create.Invoke(null, new object?[] { "New email", account, message, "Inbox" })!);
+        var action = toast.Descendants("action").Single(item => (string?)item.Attribute("content") == "Mark as Read");
+        Check((string?)action.Attribute("arguments") == read && action.Attribute("activationType") is null, "Reminder mark as read invokes the app with the target email");
+        var unreadNew = new MailSummary(Guid.NewGuid(), "Inbox", false, false, false, "New unread", "", DateTime.Now, "", "", "", "");
+        var readNew = unreadNew with { Id = Guid.NewGuid(), Read = true };
+        var unreadOld = unreadNew with { Id = Guid.NewGuid() };
+        var arrivalIds = new HashSet<Guid> { unreadNew.Id, readNew.Id };
+        Check(MailForm.UnreadReminderMessages([unreadOld, readNew, unreadNew], arrivalIds).Select(mail => mail.Id).SequenceEqual([unreadNew.Id]),
+            "Reminders exclude read arrivals and unrelated older unread mail");
+        Check(MailForm.UnreadReminderMessages([unreadNew with { Read = true }, readNew], arrivalIds).Length == 0,
+            "Reminders are suppressed when arrivals become read before notification preparation");
+        const string folder = "gmail-label:Clients/Quotes; A&B=\u2713";
+        string custom = MailReminderArguments.Create(account, message, markAsRead: true, folder: folder);
+        Check(MailReminderArguments.ParseFolder(custom) == folder && MailReminderArguments.Parse(custom) == (account, message), "Reminder arguments preserve nested folders and reserved characters");
+        Check(MailReminderArguments.ParseFolder($"action=open&account={account:D}&message={message:D}") == "Inbox", "Older reminder notifications still open Inbox");
+        toast = System.Xml.Linq.XElement.Parse((string)create.Invoke(null, new object?[] { "New email", account, message, folder })!);
+        Check(toast.Descendants("action").All(item => MailReminderArguments.ParseFolder((string)item.Attribute("arguments")!) == folder) && MailReminderArguments.ParseFolder((string)toast.Attribute("launch")!) == folder, "All reminder actions target the original folder");
+        foreach (string eligible in new[] { "Inbox", "Archive", "Clients/Invoices", "INBOX/Orders", "[Gmail]/Receipts" })
+            Check(ServerMailbox.AllowsArrivalReminder(eligible, MailKit.FolderAttributes.None), $"Arrival reminders include {eligible}");
+        foreach (string excluded in new[] { "Drafts", "draft", "Bin", "Trash", "Spam", "Junk", "Junk Email", "Deleted Items", "[Gmail]/Trash", "Junk/Receipts", "Sent", "[Gmail]/All Mail" })
+            Check(!ServerMailbox.AllowsArrivalReminder(excluded, MailKit.FolderAttributes.None), $"Arrival reminders exclude {excluded}");
+        foreach (var attribute in new[] { MailKit.FolderAttributes.Drafts, MailKit.FolderAttributes.Trash, MailKit.FolderAttributes.Junk, MailKit.FolderAttributes.Sent })
+            Check(!ServerMailbox.AllowsArrivalReminder("Localized folder", attribute), $"Special folder flag {attribute} prevents reminders");
     }
 
     private static long Sql(string path, string sql)
@@ -91,6 +438,27 @@ internal static class Program
         Check(concurrent.Count <= 200, "message cache remains bounded under concurrent access");
     }
 
+    [System.Runtime.InteropServices.DllImport("dwmapi.dll", ExactSpelling = true)]
+    private static extern int DwmGetWindowAttribute(nint window, int attribute, out int value, int size);
+
+    private static void CheckWindowChrome()
+    {
+        using var window = new Form { ShowInTaskbar = false };
+        WindowChromeTheme.Apply(window, true);
+        _ = window.Handle;
+        Check(DwmGetWindowAttribute(window.Handle, 20, out int dark, sizeof(int)) == 0 && dark == 1,
+            "New window handles use the selected dark title bar theme");
+        WindowChromeTheme.Apply(window, false);
+        Check(DwmGetWindowAttribute(window.Handle, 20, out dark, sizeof(int)) == 0 && dark == 0,
+            "Existing title bars update immediately to light theme");
+        WindowChromeTheme.Apply(window, true);
+        Check(DwmGetWindowAttribute(window.Handle, 20, out dark, sizeof(int)) == 0 && dark == 1,
+            "Existing title bars update immediately to dark theme");
+        typeof(Control).GetMethod("RecreateHandle", Instance)!.Invoke(window, null);
+        Check(DwmGetWindowAttribute(window.Handle, 20, out dark, sizeof(int)) == 0 && dark == 1,
+            "Recreated window handles retain the latest title bar theme");
+    }
+
     private static void CheckPlainTextPadding()
     {
         using var body = new PaddedMailBody
@@ -107,6 +475,16 @@ internal static class Program
         position = body.GetPositionFromCharIndex(0);
         Check(position.X >= inset && position.Y >= inset, "plain-text inset survives resizing and changing messages");
         Check(body.Text == "Replacement message", "preview padding does not insert whitespace into copied email text");
+        Check(PreviewFind.Match("Alpha beta ALPHA", "alpha", 0, false) == 0 &&
+            PreviewFind.Match("Alpha beta ALPHA", "alpha", 5, false) == 11,
+            "Plain-text preview Find navigates case-insensitive matches");
+        Check(PreviewFind.Match("Alpha beta ALPHA", "alpha", 16, false) == 0 &&
+            PreviewFind.Match("Alpha beta ALPHA", "alpha", 0, true) == 11 &&
+            PreviewFind.Match("Alpha beta ALPHA", "alpha", 11, true) == 0,
+            "Plain-text preview Find wraps forward and backward");
+        Check(PreviewFind.Match("Email body", "absent", 0, false) == -1 &&
+            PreviewFind.Match("Email body", "", 0, false) == -1,
+            "Plain-text preview Find handles missing and empty queries");
     }
 
     private static void CheckHtmlRendering(string root)
@@ -124,6 +502,39 @@ internal static class Program
                 Check(preview.Visible && !preview.IsShowingDocument, "initial browser render stays visible behind its loading cover");
                 Check(await loading, "blocked-content preview reaches a painted frame");
                 Check(preview.IsShowingDocument, "loading cover is removed only after the preview is painted");
+
+                using (var moveMenu = new ContextMenuStrip())
+                {
+                    moveMenu.Items.Add("Move to folder");
+                    var clicked = new TaskCompletionSource<bool>();
+                    EventHandler dismiss = (_, _) => { moveMenu.Close(); clicked.TrySetResult(true); };
+                    preview.PreviewPointerPressed += dismiss;
+                    moveMenu.Show(window, new Point(10, 10));
+                    Check(moveMenu.Visible, "Move menu is open before clicking the HTML preview");
+                    await preview.CoreWebView2.ExecuteScriptAsync("document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0 }));");
+                    await clicked.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    Check(!moveMenu.Visible && preview.IsShowingDocument, "Clicking the HTML preview dismisses the Move menu without hiding the email");
+                    preview.PreviewPointerPressed -= dismiss;
+                }
+
+                await preview.ShowFindAsync("First message");
+                Check(preview.CoreWebView2.Find.MatchCount == 1,
+                    "HTML preview Find locates text within the displayed email");
+                preview.CoreWebView2.Find.Stop();
+                await preview.ShowFindAsync("not present in this email");
+                Check(preview.CoreWebView2.Find.MatchCount == 0,
+                    "HTML preview Find reports missing text without searching other emails");
+                preview.CoreWebView2.Find.Stop();
+
+                string documentColors = await preview.CoreWebView2.ExecuteScriptAsync("getComputedStyle(document.body).color + getComputedStyle(document.body).backgroundColor");
+                ScrollbarTheme.Apply(window, true);
+                Check((await preview.CoreWebView2.ExecuteScriptAsync("getComputedStyle(document.documentElement).scrollbarColor")).Contains("32, 41, 57"),
+                    "Open HTML previews update their scrollbars to dark theme");
+                Check(await preview.CoreWebView2.ExecuteScriptAsync("getComputedStyle(document.body).color + getComputedStyle(document.body).backgroundColor") == documentColors,
+                    "Scrollbar theme changes preserve email content colors");
+                ScrollbarTheme.Apply(window, false);
+                Check((await preview.CoreWebView2.ExecuteScriptAsync("getComputedStyle(document.documentElement).scrollbarColor")).Contains("239, 244, 251"),
+                    "Open HTML previews update their scrollbars to light theme");
 
                 preview.CoreWebView2.WebResourceRequested += (_, request) =>
                 {

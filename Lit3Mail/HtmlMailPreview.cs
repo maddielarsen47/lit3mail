@@ -33,12 +33,22 @@ internal sealed class HtmlMailPreview : WebView2
     private int displayVersion;
     private bool allowRemoteImages;
     private bool allowInlineImages;
+    private bool darkScrollbars;
+    internal event EventHandler? PreviewPointerPressed;
     public HtmlMailPreview() : this(null) { }
 
     internal HtmlMailPreview(string? dataFolder)
     {
         customDataFolder = dataFolder;
         DefaultBackgroundColor = Color.White;
+        KeyDown += (_, args) =>
+        {
+            if (args.KeyData == (Keys.Control | Keys.F))
+            {
+                args.SuppressKeyPress = true;
+                _ = ShowFindAsync();
+            }
+        };
         memoryTimer.Tick += (_, _) =>
         {
             memoryTimer.Stop();
@@ -230,6 +240,50 @@ internal sealed class HtmlMailPreview : WebView2
         allowRemoteImages && Uri.TryCreate(source, UriKind.Absolute, out var uri) &&
         quoteImages.TryGetValue(uri, out var image) ? image : null;
 
+    internal async Task ShowFindAsync(string term = "")
+    {
+        if (IsDisposed || CoreWebView2 is not { } core)
+            return;
+        try
+        {
+            var options = core.Environment.CreateFindOptions();
+            options.FindTerm = term;
+            options.ShouldHighlightAllMatches = true;
+            options.SuppressDefaultFindDialog = false;
+            await core.Find.StartAsync(options).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        catch (TimeoutException)
+        {
+            // Some runtimes show the Find bar but leave StartAsync pending when there are no matches.
+        }
+        catch (Exception error) when (error is InvalidOperationException or System.Runtime.InteropServices.COMException)
+        {
+            if (!IsDisposed)
+                ThemedPopup.Show(FindForm(), "Find is unavailable while this preview is loading. Please try again.", "Find in email");
+        }
+    }
+
+    internal void ApplyScrollbarTheme(bool dark)
+    {
+        darkScrollbars = dark;
+        _ = RefreshScrollbarThemeAsync();
+    }
+
+    private async Task RefreshScrollbarThemeAsync()
+    {
+        if (IsDisposed || CoreWebView2 is not { } core)
+            return;
+        string color = darkScrollbars ? "#aabcd6 #202939" : "#4c617e #eff4fb";
+        try
+        {
+            await core.ExecuteScriptAsync($"document.documentElement.style.setProperty('scrollbar-color', '{color}', 'important');");
+        }
+        catch (Exception error) when (error is InvalidOperationException or System.Runtime.InteropServices.COMException or ObjectDisposedException)
+        {
+            // Closing or navigating a preview can invalidate its browser while the theme changes.
+        }
+    }
+
     public void ClearDisplay() => ResetDisplay(keepVisible: false);
 
     private void ResetDisplay(bool keepVisible)
@@ -404,8 +458,14 @@ internal sealed class HtmlMailPreview : WebView2
                 if (e.Source == navigationTarget)
                     documentPainted?.TrySetResult(true);
             }
+            else if (message == "find-preview")
+                BeginInvoke(() => _ = ShowFindAsync());
             else if (message == "dismiss-preview-menu")
-                BeginInvoke(() => previewMenu?.Close());
+                BeginInvoke(() =>
+                {
+                    previewMenu?.Close();
+                    PreviewPointerPressed?.Invoke(this, EventArgs.Empty);
+                });
             else if (message.StartsWith(menuPrefix, StringComparison.Ordinal))
             {
                 if (JsonSerializer.Deserialize<string?[]>(message[menuPrefix.Length..]) is [var selection, var source, var link])
@@ -442,6 +502,7 @@ internal sealed class HtmlMailPreview : WebView2
 
             try
             {
+                await RefreshScrollbarThemeAsync();
                 await core.ExecuteScriptAsync("""
                     // Some email templates explicitly reset all body spacing.
                     // Restore a small reading inset only when none remains.
@@ -453,6 +514,11 @@ internal sealed class HtmlMailPreview : WebView2
                         document.body.style.setProperty('box-sizing', 'border-box', 'important');
                     }
                     document.addEventListener('keydown', event => {
+                        if (event.ctrlKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
+                            event.preventDefault();
+                            chrome.webview.postMessage('find-preview');
+                            return;
+                        }
                         if (event.ctrlKey && !event.altKey && !event.shiftKey &&
                             event.key.toLowerCase() === 'c' && globalThis.lit3mailSelectedImage &&
                             !getSelection()?.toString()) {
@@ -461,8 +527,7 @@ internal sealed class HtmlMailPreview : WebView2
                         }
                     });
                     document.addEventListener('pointerdown', event => {
-                        if (event.button === 0)
-                            chrome.webview.postMessage('dismiss-preview-menu');
+                        chrome.webview.postMessage('dismiss-preview-menu');
                     }, true);
                     document.addEventListener('contextmenu', event => {
                         event.preventDefault();
@@ -642,6 +707,7 @@ internal sealed class HtmlMailPreview : WebView2
                 }
             }
         }).Enabled = !string.IsNullOrEmpty(selection);
+        menu.Items.Add("Find...", null, (_, _) => BeginInvoke(() => _ = ShowFindAsync()));
         if (!string.IsNullOrWhiteSpace(link))
         {
             menu.Items.Add("Copy link", null, (_, _) =>

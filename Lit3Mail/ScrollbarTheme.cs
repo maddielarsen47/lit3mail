@@ -9,8 +9,11 @@ internal static class ScrollbarTheme
 
     public static void Apply(Control control, bool dark)
     {
-        if (control is HtmlMailPreview)
+        if (control is HtmlMailPreview html)
+        {
+            html.ApplyScrollbarTheme(dark);
             return;
+        }
 
         if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000) &&
             control is (ScrollableControl { AutoScroll: true } or RichTextBox or ListBox or ScrollBar or
@@ -25,14 +28,14 @@ internal static class ScrollbarTheme
     {
         private readonly Control control;
         private bool dark;
-        private bool appliedDark;
+        private bool? appliedDark;
 
         public NativeTheme(Control control)
         {
             this.control = control;
             control.HandleCreated += (_, _) =>
             {
-                appliedDark = false;
+                appliedDark = null;
                 Apply(dark);
             };
         }

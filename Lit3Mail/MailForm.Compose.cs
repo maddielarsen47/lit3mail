@@ -42,14 +42,17 @@ public partial class MailForm
     private const int ComposePaneHeight = 500;
     private const string SavingDraftStatus = "Saving draft...";
     private const string SendingMailStatus = "Sending mail...";
-    private readonly Panel composeQuoteHost = new() { Dock = DockStyle.Fill, Visible = false };
+    private readonly EntryFieldPanel composeQuoteHost = new()
+    {
+        Dock = DockStyle.Fill, Visible = false, Padding = new Padding(1)
+    };
     private readonly RowStyle composeQuoteRow = new(SizeType.Absolute, 0);
     private readonly Label composeQuoteLabel = new() { Text = "Quote", AutoSize = true, Visible = false };
     private readonly List<Button> composeActionCopies = [];
     private readonly PaddedMailBody composeQuoteFallback = new()
     {
         Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = RichTextBoxScrollBars.Vertical, DetectUrls = false,
-        AccessibleName = "Original message"
+        AccessibleName = "Original message", BorderStyle = BorderStyle.None
     };
     private readonly Button showComposeQuoteImages = new()
     {
@@ -86,6 +89,9 @@ public partial class MailForm
     private sealed class ComposeSession
     {
         public ComposeDraft? Baseline;
+        public ComposeDraft? CloseBaseline;
+        public Task<bool>? AutomaticSave;
+        public readonly SemaphoreSlim LocalDraftGate = new(1, 1);
         public ResponseOrigin? Response;
         public EditingDraft? EditingServerDraft;
         public Guid? EditingLocalDraft;
@@ -113,6 +119,8 @@ public partial class MailForm
     {
         hints.SetToolTip(showComposeQuoteImages, showComposeQuoteImages.AccessibleDescription);
         InitializeComposePage(headingFont, hints);
+        InitializeAutomaticDraftSaving();
+        EnableComposeFileDrop(composePage);
         Controls.Add(composePage);
 
         composeBody.TextChanged += (_, _) =>
@@ -143,7 +151,7 @@ public partial class MailForm
         reply.Click += async (_, _) => await OpenResponseAsync(isReply: true);
         replyAll.Click += async (_, _) => await OpenResponseAsync(isReply: true, includeOtherRecipients: true);
         forward.Click += async (_, _) => await OpenResponseAsync(isReply: false);
-        backFromCompose.Click += (_, _) => LeaveCompose();
+        backFromCompose.Click += async (_, _) => await LeaveComposeAsync();
         localDrafts.Click += async (_, _) => await OpenLocalDraftAsync();
         Shown += async (_, _) => await RefreshLocalDraftCountAsync();
 
@@ -194,14 +202,15 @@ public partial class MailForm
     private void OpenCompose(Control focus, bool resetBaseline = true)
     {
         composeStatus.Text = "";
+        composeAutoSaveStatus.Text = database is null ? "" : "Drafts save automatically on this computer.";
         sendMail.Enabled = ComposeSender?.Mailbox is not null;
         saveDraft.Enabled = database is not null || sendMail.Enabled;
         composeAddressDetails.Checked = false;
-        if (resetBaseline)
-            composeSession.Baseline = CaptureDraft();
         var window = composeWindow ?? CreateComposeWindow();
         composePage.Show();
         window.Show();
+        if (resetBaseline)
+            composeSession.CloseBaseline = composeSession.Baseline = CaptureDraft();
         DisplayComposeQuote();
         UpdateRecipientAccount();
         focus.Focus();
@@ -241,11 +250,13 @@ public partial class MailForm
             this.PostIfHandleAvailable(() =>
             {
                 if (ReferenceEquals(composeWindow, window))
-                    LeaveCompose();
+                    _ = LeaveComposeAsync();
             });
         };
         composeWindow = window;
         window.Controls.Add(composePage);
+        EnableComposeFileDrop(window, includeChildren: false);
+        WindowChromeTheme.Apply(window, darkTitleBar);
         return window;
     }
 
@@ -323,7 +334,8 @@ public partial class MailForm
         composeSession.QuoteImageSource = null;
         composeSession.ShowQuoteImages = false;
         composeSession.Response = null;
-        composeSession.Baseline = null;
+        composeSession.CloseBaseline = composeSession.Baseline = null;
+        composeAutoSaveStatus.Text = "";
         composeSession.EditingServerDraft = null;
         composeSession.EditingLocalDraft = null;
         composeSession.LocalDraftServerLink = null;
@@ -524,56 +536,136 @@ public partial class MailForm
         }
     }
 
-    private void LeaveCompose()
+    private bool NeedsComposeCloseDecision() => composeSession.EditingLocalDraft is not null ||
+        composeSession.EditingServerDraft is not null || composeSession.CloseBaseline is { } original &&
+        !SameDraft(CaptureDraft(), original);
+
+    private async Task LeaveComposeAsync()
     {
-        if (composePage.Enabled && (!HasUnsavedDrafts() || ConfirmDiscardDrafts()))
-            CloseCompose();
+        if (!composePage.Enabled || composeSession.OperationPending || closingComposeDraft)
+            return;
+        closingComposeDraft = true;
+        composePage.Enabled = false;
+        try
+        {
+            if (composeAutoSaveTask is { } pending)
+                await pending;
+            if (IsDisposed)
+                return;
+            if (!NeedsComposeCloseDecision())
+            {
+                CloseCompose();
+                return;
+            }
+            var choice = ThemedPopup.Show(ComposeDialogOwner,
+                "Save this draft to the mail server before closing?\n\nDiscard removes the draft saved on this computer.",
+                "Close draft", MessageBoxButtons.YesNoCancel, MessageBoxIcon.Question,
+                MessageBoxDefaultButton.Button1, new Dictionary<DialogResult, string>
+                {
+                    [DialogResult.Yes] = "Save Draft", [DialogResult.No] = "Discard", [DialogResult.Cancel] = "Keep Editing"
+                });
+            if (choice == DialogResult.Yes)
+                await SaveComposeDraftAsync(closeOnLocalFallback: false);
+            else if (choice == DialogResult.No && await DiscardLocalComposeDraftAsync(composeSession))
+                FinishCompose();
+        }
+        finally
+        {
+            closingComposeDraft = false;
+            if (!IsDisposed)
+                composePage.Enabled = true;
+        }
     }
 
-    private async Task<bool> SaveDraftLocallyAsync(ComposeDraft snapshot, ComposeSession? session = null)
+    private async Task<bool> DiscardLocalComposeDraftAsync(ComposeSession session)
+    {
+        if (session.AutomaticSave is { } pending)
+            await pending;
+        await session.LocalDraftGate.WaitAsync();
+        try
+        {
+            if (session.EditingLocalDraft is not { } id || database is null)
+                return true;
+            try
+            {
+                await Task.Run(() => database.DeleteLocalDraft(id));
+                session.EditingLocalDraft = null;
+                await RefreshLocalDraftCountAsync();
+                return true;
+            }
+            catch (Microsoft.Data.Sqlite.SqliteException)
+            {
+                if (!IsDisposed)
+                    ThemedPopup.Show(ComposeDialogOwner, "Could not discard the local draft. Your draft is still open; please try again.", "Discard draft");
+                return false;
+            }
+        }
+        finally { session.LocalDraftGate.Release(); }
+    }
+
+    private async Task<bool> SaveDraftLocallyAsync(ComposeDraft snapshot, ComposeSession? session = null, bool automatic = false)
     {
         if (database is null)
             return false;
 
         session ??= composeSession;
-        var id = session.EditingLocalDraft ?? Guid.NewGuid();
-        var editor = new DraftEditorState(snapshot.To, snapshot.Cc, snapshot.Bcc, snapshot.ReplyTo,
-            snapshot.Subject, snapshot.UsesDefaultReplyTo, snapshot.BodyRtf, snapshot.Signature, snapshot.HtmlQuote,
-            snapshot.Response);
-        var sender = snapshot.Sender;
-        var link = session.LocalDraftServerLink;
-        if (sender is not null && session.EditingServerDraft is { } serverDraft && ReferenceEquals(serverDraft.Account, sender))
-            link = (sender.Id, serverDraft.Id, sender.ConnectionKey());
-        if (link is { } previous && (sender?.Id != previous.SenderId || sender.ConnectionKey() != previous.ConnectionKey))
-            link = null;
-        var draft = new LocalDraft(snapshot.Sender?.Id, editor, snapshot.Files.ToArray(),
-            link?.DraftId, link?.ConnectionKey);
+        if (!automatic && session.AutomaticSave is { } pending)
+            await pending;
+        await session.LocalDraftGate.WaitAsync();
         try
         {
-            await Task.Run(() => database.SaveLocalDraft(id, snapshot.Sender?.Email.Trim() ?? "", draft));
-            await RefreshLocalDraftCountAsync();
-            return true;
+            var id = session.EditingLocalDraft ?? Guid.NewGuid();
+            var editor = new DraftEditorState(snapshot.To, snapshot.Cc, snapshot.Bcc, snapshot.ReplyTo,
+                snapshot.Subject, snapshot.UsesDefaultReplyTo, snapshot.BodyRtf, snapshot.Signature, snapshot.HtmlQuote,
+                snapshot.Response);
+            var sender = snapshot.Sender;
+            var link = session.LocalDraftServerLink;
+            if (sender is not null && session.EditingServerDraft is { } serverDraft && ReferenceEquals(serverDraft.Account, sender))
+                link = (sender.Id, serverDraft.Id, sender.ConnectionKey());
+            if (link is { } previous && (sender?.Id != previous.SenderId || sender.ConnectionKey() != previous.ConnectionKey))
+                link = null;
+            var draft = new LocalDraft(snapshot.Sender?.Id, editor, snapshot.Files.ToArray(),
+                link?.DraftId, link?.ConnectionKey);
+            try
+            {
+                await Task.Run(() => database.SaveLocalDraft(id, snapshot.Sender?.Email.Trim() ?? "", draft));
+                session.EditingLocalDraft = id;
+                await RefreshLocalDraftCountAsync();
+                return true;
+            }
+            catch (Microsoft.Data.Sqlite.SqliteException)
+            {
+                return false;
+            }
         }
-        catch (Microsoft.Data.Sqlite.SqliteException)
-        {
-            return false;
-        }
+        finally { session.LocalDraftGate.Release(); }
     }
 
     private async Task RemoveLocalDraftAfterServerSuccessAsync(ComposeSession? session = null)
     {
-        if ((session ?? composeSession).EditingLocalDraft is not { } id || database is null)
+        session ??= composeSession;
+        if (database is null)
             return;
+        if (session.AutomaticSave is { } pending)
+            await pending;
+        await session.LocalDraftGate.WaitAsync();
         try
         {
-            await Task.Run(() => database.DeleteLocalDraft(id));
-            await RefreshLocalDraftCountAsync();
+            if (session.EditingLocalDraft is not { } id)
+                return;
+            try
+            {
+                await Task.Run(() => database.DeleteLocalDraft(id));
+                session.EditingLocalDraft = null;
+                await RefreshLocalDraftCountAsync();
+            }
+            catch (Microsoft.Data.Sqlite.SqliteException)
+            {
+                if (!IsDisposed && !backgroundShutdown)
+                    ThemedPopup.Show(this, "The server operation succeeded. A copy remains in Local Drafts.", Text);
+            }
         }
-        catch (Microsoft.Data.Sqlite.SqliteException)
-        {
-            if (!IsDisposed && !backgroundShutdown)
-                ThemedPopup.Show(this, "The server operation succeeded. A copy remains in Local Drafts.", Text);
-        }
+        finally { session.LocalDraftGate.Release(); }
     }
 
     private void BeginComposeOperation(string status)
@@ -910,7 +1002,7 @@ public partial class MailForm
         }
     }
 
-    private async Task SaveComposeDraftAsync()
+    private async Task SaveComposeDraftAsync(bool closeOnLocalFallback = true)
     {
         if (composeSession.OperationPending)
             return;
@@ -1027,6 +1119,11 @@ public partial class MailForm
                 return;
             if (savedLocally)
             {
+                if (!closeOnLocalFallback)
+                {
+                    composeSession.OperationFailure = $"{reason} The draft is safe on this computer. Keep editing or try Save Draft again to save it to the server.";
+                    return;
+                }
                 FinishCompose();
                 ShowComposeOperationStatus($"{reason} Draft saved on this computer. Find it under Local Drafts.", persistent: true);
             }
@@ -1173,6 +1270,11 @@ public partial class MailForm
             {
                 composeQuoteHost.Margin = fieldFrame.Margin;
                 composeQuoteHost.Controls.Add(composeQuoteFallback);
+                var quoteMenu = new ContextMenuStrip();
+                quoteMenu.Items.Add("Copy", null, (_, _) => composeQuoteFallback.Copy());
+                quoteMenu.Items.Add("Find...", null, (_, _) => composeQuoteFallback.ShowFind());
+                composeQuoteFallback.ContextMenuStrip = quoteMenu;
+                composeQuoteFallback.Disposed += (_, _) => quoteMenu.Dispose();
                 var quoteActions = new FlowLayoutPanel
                 {
                     Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink
@@ -1216,6 +1318,8 @@ public partial class MailForm
         fields.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         var actions = CreateActionRow(copy: false);
         fields.Controls.Add(actions, 1, fields.RowCount++);
+        fields.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        fields.Controls.Add(composeAutoSaveStatus, 1, fields.RowCount++);
         composeStatus.TextChanged += (_, _) => composeStatus.Visible = composeStatus.Text.Length > 0;
         composePage.ClientSizeChanged += (_, _) => composeStatus.MaximumSize =
             new Size(Math.Max(1, composePage.ClientSize.Width - composePage.Padding.Horizontal), 0);
@@ -1236,19 +1340,22 @@ public partial class MailForm
             };
             AddButton(backFromCompose, new Padding(0, 0, 8, 0));
             AddButton(saveDraft, new Padding(0, 0, 8, 0));
-            AddButton(attachFiles, Padding.Empty);
-            row.Controls.Add(new Label
+            if (copy)
             {
-                Text = "·", AutoSize = true, Anchor = AnchorStyles.None,
-                Margin = new Padding(8, 0, 8, 0), AccessibleRole = AccessibleRole.Separator
-            });
-            AddButton(sendMail, Padding.Empty);
+                AddButton(attachFiles, Padding.Empty);
+                row.Controls.Add(new Label
+                {
+                    Text = "·", AutoSize = true, Anchor = AnchorStyles.None,
+                    Margin = new Padding(8, 0, 8, 0), AccessibleRole = AccessibleRole.Separator
+                });
+                AddButton(sendMail, Padding.Empty);
+            }
             return row;
 
             void AddButton(Button original, Padding margin)
             {
                 Button button = original;
-                if (copy)
+                if (copy && original != attachFiles && original != sendMail)
                 {
                     button = new Button
                     {
@@ -1384,6 +1491,8 @@ public partial class MailForm
             {
                 Dock = DockStyle.Fill, Visible = false, AccessibleName = "Original HTML message"
             };
+            composeQuotePreview.PreviewPointerPressed += (_, _) => CloseMoveMenu();
+            composeQuotePreview.ApplyScrollbarTheme(darkTitleBar);
             composeQuoteHost.Controls.Add(composeQuotePreview);
             composeQuotePreview.BringToFront();
         }

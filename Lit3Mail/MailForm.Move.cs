@@ -10,6 +10,7 @@ public partial class MailForm
     private MessageDrag? pendingMessageDrag;
     private MessageDrag? activeMessageDrag;
     private FolderEntry? highlightedDropFolder;
+    private ContextMenuStrip? activeMoveMenu;
 
     private sealed record MessageDrag(FolderEntry Source, HashSet<Guid> Ids, Point Start);
 
@@ -208,6 +209,19 @@ public partial class MailForm
         folders.Invalidate();
     }
 
+    private void CloseMoveMenu()
+    {
+        if (activeMoveMenu is { IsDisposed: false } menu)
+            menu.Close(ToolStripDropDownCloseReason.AppClicked);
+        activeMoveMenu = null;
+    }
+
+    private void MoveMenuClosed(object? sender, ToolStripDropDownClosedEventArgs args)
+    {
+        if (ReferenceEquals(activeMoveMenu, sender))
+            activeMoveMenu = null;
+    }
+
     private void ShowMoveMenu(ContextMenuStrip menu, Control? anchor = null)
     {
         if (SelectedFolder is not { } source || SelectedMessage is null)
@@ -231,6 +245,10 @@ public partial class MailForm
         }
         if (menu.Items.Count > 0)
         {
+            CloseMoveMenu();
+            activeMoveMenu = menu;
+            menu.Closed -= MoveMenuClosed;
+            menu.Closed += MoveMenuClosed;
             menu.Renderer = exportMenu.Renderer;
             var target = anchor ?? moveMail;
             menu.Show(target, new Point(0, target.Height));
@@ -390,6 +408,19 @@ public partial class MailForm
                 _ = RefreshFolderCounts(entry.Account, mailbox, true, mailboxLifetime.Token);
         }
         catch (OperationCanceledException) when (mailboxLifetime.IsCancellationRequested) { }
+        catch (Exception error) when (confirmed)
+        {
+            // A cache/UI refresh failure must not turn a confirmed server move into a deletion error.
+            System.Diagnostics.Debug.WriteLine($"Message folder refresh failed after success ({error.GetType().Name}).");
+            ClearPendingIds();
+            if (!IsDisposed && !backgroundShutdown)
+            {
+                ShowMoveStatus(deleting ? "Messages deleted. Refresh the folder to update its view." :
+                    "Messages moved. Refresh the folder to update its view.");
+                if (SelectedFolder == entry && ReferenceEquals(entry.Account.Mailbox, mailbox))
+                    _ = ShowFolder(SelectedMessage, refreshCounts: true, backgroundRefresh: true);
+            }
+        }
         catch (Exception error) when (!confirmed)
         {
             ClearPendingIds();

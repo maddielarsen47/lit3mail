@@ -14,6 +14,7 @@ public partial class MailForm
         Text = "Attach Files...", AutoSize = true, FlatStyle = FlatStyle.Flat,
         Tag = ToolbarIcon.PaperClip, Padding = new Padding(22, 0, 0, 0)
     };
+    private readonly Button openComposeAttachment = new() { Text = "Open", AccessibleName = "Open selected draft attachment", AutoSize = true };
     private readonly Button removeAttachment = new() { Text = "Remove", AutoSize = true };
     private readonly ComboBox composeAttachmentPicker = new()
     {
@@ -48,13 +49,24 @@ public partial class MailForm
     private void InitializeAttachmentControls()
     {
         var composeAttachmentLabel = AttachmentLabel();
-        composeAttachmentLabel.Anchor = composeAttachmentPicker.Anchor = removeAttachment.Anchor = AnchorStyles.Left;
+        composeAttachmentLabel.Anchor = composeAttachmentPicker.Anchor = openComposeAttachment.Anchor = removeAttachment.Anchor = AnchorStyles.Left;
         composeAttachmentLabel.Margin = new Padding(0, 0, 8, 0);
         composeAttachmentPicker.Margin = new Padding(0, 0, 8, 0);
+        openComposeAttachment.Margin = new Padding(0, 0, 8, 0);
         removeAttachment.Margin = Padding.Empty;
         composeAttachmentPanel.Controls.Add(composeAttachmentLabel);
         composeAttachmentPanel.Controls.Add(composeAttachmentPicker);
+        composeAttachmentPanel.Controls.Add(openComposeAttachment);
         composeAttachmentPanel.Controls.Add(removeAttachment);
+        var attachmentEditNote = new Label
+        {
+            Text = "Edits to opened files won't update attachments. Remove and reattach edited files.",
+            AutoSize = true, Margin = new Padding(0, 6, 0, 0)
+        };
+        composeAttachmentPanel.SetFlowBreak(removeAttachment, true);
+        composeAttachmentPanel.Controls.Add(attachmentEditNote);
+        composeAttachmentPanel.ClientSizeChanged += (_, _) => attachmentEditNote.MaximumSize =
+            new Size(Math.Max(1, composeAttachmentPanel.ClientSize.Width), 0);
         var loadingFont = new Font(Font, FontStyle.Italic);
         previewAttachmentsLoading.Font = loadingFont;
         previewAttachmentsLoading.Disposed += (_, _) => loadingFont.Dispose();
@@ -67,6 +79,7 @@ public partial class MailForm
         previewAttachmentPanel.Controls.Add(saveAllAttachments);
         previewAttachmentPanel.Controls.Add(previewAttachmentStatus);
 
+        openComposeAttachment.Click += async (_, _) => await OpenComposeAttachmentAsync();
         attachFiles.Click += async (_, _) => await ChooseComposeFilesAsync();
         removeAttachment.Click += (_, _) =>
         {
@@ -103,6 +116,68 @@ public partial class MailForm
         static Label AttachmentLabel() => new() { Text = "Attachments", AutoSize = true, Margin = new Padding(0, 7, 6, 0) };
     }
 
+    private async Task OpenComposeAttachmentAsync()
+    {
+        if (composeAttachmentPicker.SelectedItem is not MailFileAttachment attachment)
+            return;
+        string directory = Path.Combine(Path.GetTempPath(), "Lit3Mail", Guid.NewGuid().ToString("N"));
+        string path = Path.Combine(directory, SafeAttachmentName(attachment.FileName));
+        bool opened = false;
+        openComposeAttachment.Enabled = false;
+        try
+        {
+            Directory.CreateDirectory(directory);
+            await File.WriteAllBytesAsync(path, attachment.Bytes, mailboxLifetime.Token);
+            // Draft attachments may have come from a forwarded email or a saved server draft.
+            await File.WriteAllTextAsync(path + ":Zone.Identifier", "[ZoneTransfer]\r\nZoneId=3\r\n", mailboxLifetime.Token);
+            if (IsDisposed)
+                return;
+            using var process = Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+            openedAttachmentFiles.Add(path);
+            opened = true;
+        }
+        catch (OperationCanceledException) when (mailboxLifetime.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            if (!IsDisposed)
+                ThemedPopup.Show(ComposeDialogOwner, MailOperationError(error, "Could not open the attachment."), Text);
+        }
+        finally
+        {
+            if (!opened)
+                DeleteOpenedAttachment(path);
+            if (!IsDisposed)
+                openComposeAttachment.Enabled = true;
+        }
+    }
+
+    private void EnableComposeFileDrop(Control control, bool includeChildren = true)
+    {
+        control.AllowDrop = true;
+        control.DragEnter += UpdateDrop;
+        control.DragOver += UpdateDrop;
+        control.DragDrop += async (_, args) =>
+        {
+            if (CanDrop(args) && args.Data?.GetData(DataFormats.FileDrop) is string[] paths)
+                await AddComposeFilesAsync(paths);
+        };
+        if (!includeChildren)
+            return;
+        foreach (Control child in control.Controls)
+            EnableComposeFileDrop(child);
+        control.ControlAdded += (_, args) =>
+        {
+            if (args.Control is { } child)
+                EnableComposeFileDrop(child);
+        };
+
+        bool CanDrop(DragEventArgs args) => composePage.Enabled && !composeSession.OperationPending &&
+            (args.AllowedEffect & DragDropEffects.Copy) != 0 &&
+            args.Data?.GetDataPresent(DataFormats.FileDrop) == true;
+        void UpdateDrop(object? sender, DragEventArgs args) =>
+            args.Effect = CanDrop(args) ? DragDropEffects.Copy : DragDropEffects.None;
+    }
+
     private async Task ChooseComposeFilesAsync()
     {
         using var picker = new OpenFileDialog
@@ -120,6 +195,13 @@ public partial class MailForm
             choosingComposeFiles = false;
         }
 
+        await AddComposeFilesAsync(picker.FileNames);
+    }
+
+    private async Task AddComposeFilesAsync(IEnumerable<string> paths)
+    {
+        if (!composePage.Enabled || composeSession.OperationPending)
+            return;
         composePage.Enabled = false;
         var failed = new List<string>();
         var oversized = new List<string>();
@@ -127,7 +209,7 @@ public partial class MailForm
         var token = mailboxLifetime.Token;
         try
         {
-            foreach (string path in picker.FileNames)
+            foreach (string path in paths)
             {
                 string name = Path.GetFileName(path);
                 try
@@ -492,7 +574,7 @@ public partial class MailForm
         }
         composeAttachmentPanel.ForeColor = previewAttachmentPanel.ForeColor = ink;
         previewAttachmentPanel.BackColor = surface;
-        foreach (var button in new[] { attachFiles, removeAttachment, openAttachment, saveAttachment, saveAllAttachments })
+        foreach (var button in new[] { attachFiles, openComposeAttachment, removeAttachment, openAttachment, saveAttachment, saveAllAttachments })
             StyleButton(button, chrome, ink, border, selected);
     }
 }

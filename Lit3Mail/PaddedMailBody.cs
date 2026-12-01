@@ -6,6 +6,18 @@ namespace Lit3Mail;
 // plain text and HTML fallbacks have the same reading inset as HTML previews.
 internal sealed class PaddedMailBody : RichTextBox
 {
+    internal void ShowFind() => PreviewFind.Show(this);
+
+    protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+    {
+        if (keyData == (Keys.Control | Keys.F))
+        {
+            ShowFind();
+            return true;
+        }
+        return base.ProcessCmdKey(ref msg, keyData);
+    }
+
     protected override void OnHandleCreated(EventArgs e)
     {
         base.OnHandleCreated(e);

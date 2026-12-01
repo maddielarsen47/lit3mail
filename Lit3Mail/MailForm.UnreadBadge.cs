@@ -70,25 +70,29 @@ public partial class MailForm
             if (IsDisposed || Disposing || generation != mailFocusGeneration)
                 return;
 
-            SetUnreadBadge(unfocusedSince is not null && accountsWithNewUnread.Count > 0);
             if (unfocusedSince is not null)
             {
                 foreach (var check in (await reminders).Where(check => check.Count > 0 && IsCurrent(check.Account, check.Cursor)))
                 {
-                    var previous = pendingMailReminders.GetValueOrDefault(check.Account);
-                    pendingMailReminders[check.Account] = previous is not null && previous.Cursor == check.Cursor
-                        ? check with { Count = previous.Count + check.Count, Preview = check.Preview ?? previous.Preview }
+                    var previous = pendingMailReminders.GetValueOrDefault((check.Account, check.Folder));
+                    pendingMailReminders[(check.Account, check.Folder)] = previous is not null && previous.Cursor == check.Cursor
+                        ? check with { Count = previous.Count + check.Count, Preview = check.Preview ?? previous.Preview, HasUnread = check.HasUnread || previous.HasUnread,
+                            MessageIds = (check.MessageIds ?? new HashSet<Guid>()).Concat(previous.MessageIds ?? new HashSet<Guid>()).ToHashSet() }
                         : check;
                 }
                 var ready = await PreparePendingMailRemindersAsync();
                 if (!IsDisposed && !recoveringFromSleep && generation == mailFocusGeneration && unfocusedSince is not null)
                 {
-                    ShowMailReminders(ready);
-                    foreach (var shown in ready)
-                        if (ReferenceEquals(pendingMailReminders.GetValueOrDefault(shown.Account), shown))
-                            pendingMailReminders.Remove(shown.Account);
+                    foreach (var shown in ShowMailReminders(ready))
+                    {
+                        if (shown.HasUnread)
+                            accountsWithNewUnread.Add(shown.Account);
+                        pendingMailReminders.Remove((shown.Account, shown.Folder));
+                    }
                 }
             }
+            // Notification-enabled accounts enter this set only after the cached email and reminder are ready.
+            SetUnreadBadge(unfocusedSince is not null && accountsWithNewUnread.Count > 0);
         }
         catch (OperationCanceledException)
         {
@@ -115,7 +119,7 @@ public partial class MailForm
             async Task CheckAccountAsync(MailAccount account)
             {
                 check.Token.ThrowIfCancellationRequested();
-                if (account.Mailbox is not { } mailbox)
+                if (account.Mailbox is not { } mailbox || account.DesktopNotifications && notificationManager is not null)
                     return;
 
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(check.Token);

@@ -29,6 +29,31 @@ internal sealed class MailBodyEditor : RichTextBox
 
     static MailBodyEditor() => Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
+    public MailBodyEditor()
+    {
+        var menu = new ContextMenuStrip();
+        var undo = menu.Items.Add("Undo", null, (_, _) => Undo());
+        menu.Items.Add(new ToolStripSeparator());
+        var cut = menu.Items.Add("Cut", null, (_, _) => Cut());
+        var copy = menu.Items.Add("Copy", null, (_, _) => Copy());
+        var paste = menu.Items.Add("Paste", null, (_, _) => PasteClipboard());
+        menu.Items.Add("Select All", null, (_, _) => SelectAll());
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(new ToolStripMenuItem("Find...", null, (_, _) => PreviewFind.Show(this))
+        {
+            ShortcutKeyDisplayString = "Ctrl+F"
+        });
+        menu.Opening += (_, _) =>
+        {
+            undo.Enabled = !ReadOnly && CanUndo;
+            cut.Enabled = !ReadOnly && SelectionLength > 0;
+            copy.Enabled = SelectionLength > 0;
+            paste.Enabled = !ReadOnly;
+        };
+        ContextMenuStrip = menu;
+        Disposed += (_, _) => menu.Dispose();
+    }
+
     public void SetPlainText(string text)
     {
         Clear();
@@ -145,6 +170,11 @@ internal sealed class MailBodyEditor : RichTextBox
 
     protected override bool ProcessCmdKey(ref Message message, Keys keyData)
     {
+        if (keyData == (Keys.Control | Keys.F))
+        {
+            PreviewFind.Show(this);
+            return true;
+        }
         Format? format = keyData switch
         {
             Keys.Control | Keys.B => Format.Bold,

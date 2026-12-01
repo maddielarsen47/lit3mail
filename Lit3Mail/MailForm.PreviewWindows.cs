@@ -35,7 +35,7 @@ public partial class MailForm
             mailbox is ServerMailbox server && server.KnowsMessage(mail.Id));
         var window = new PreviewWindow(mail, LoadContent, mailbox, ShouldShowRemoteContent(mail.Id),
             mailboxLifetime.Token, entry is not null && openedEml?.Id != mail.Id,
-            entry?.Folder == "Drafts", RunAction)
+            entry?.Folder == "Drafts", RunAction, CloseMoveMenu)
         {
             Icon = Icon, Font = Font, BackColor = preview.BackColor, ForeColor = previewSubject.ForeColor
         };
@@ -192,10 +192,11 @@ public partial class MailForm
 
         public PreviewWindow(MailSummary mail, Func<CancellationToken, Task<MailContent>> load,
             IMailbox? mailbox, bool allowImages, CancellationToken token, bool serverMessage,
-            bool draft, Func<string, PreviewWindow, Task> runAction)
+            bool draft, Func<string, PreviewWindow, Task> runAction, Action dismissMoveMenu)
         {
             lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
             loadToken = lifetime.Token;
+            html.PreviewPointerPressed += (_, _) => dismissMoveMenu();
             showImages = allowImages;
             var hints = new ToolTip();
             hints.SetToolTip(images, images.AccessibleDescription);
@@ -277,6 +278,7 @@ public partial class MailForm
             var menu = new ContextMenuStrip();
             var copy = menu.Items.Add("Copy", null, (_, _) => body.Copy());
             menu.Opening += (_, _) => copy.Enabled = body.SelectionLength > 0;
+            menu.Items.Add("Find...", null, (_, _) => body.ShowFind());
             body.ContextMenuStrip = menu;
             void LayoutHeaders()
             {
@@ -440,6 +442,19 @@ public partial class MailForm
             };
         }
 
+        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
+        {
+            if (keyData == (Keys.Control | Keys.F))
+            {
+                if (html.Visible)
+                    _ = html.ShowFindAsync();
+                else
+                    body.ShowFind();
+                return true;
+            }
+            return base.ProcessCmdKey(ref msg, keyData);
+        }
+
         public void ApplyTheme(MailForm owner)
         {
             BackColor = owner.preview.BackColor;
@@ -463,14 +478,7 @@ public partial class MailForm
             if (body.ContextMenuStrip is { } menu)
                 menu.Renderer = owner.exportMenu.Renderer;
             EntryBorderTheme.Apply(this, owner.reply.FlatAppearance.BorderColor);
-            ScrollbarTheme.Apply(this, owner.darkTitleBar);
-            if (IsHandleCreated)
-            {
-                int dark = owner.darkTitleBar ? 1 : 0;
-                DwmSetWindowAttribute(Handle, UseImmersiveDarkMode, ref dark, sizeof(int));
-            }
-            else
-                HandleCreated += (_, _) => ApplyTheme(owner);
+            WindowChromeTheme.Apply(this, owner.darkTitleBar);
         }
 
         private async Task DisplayBody(bool preserveDisplay = false)

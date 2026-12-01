@@ -14,6 +14,11 @@ internal static class MailFolders
             leaf.Equals("Junk Mail", StringComparison.OrdinalIgnoreCase);
     }
 
+    public static bool AllowsArrivalReminder(string name) => name
+        .Split(['/', '\\', ':'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        .All(part => !IsSpamFolder(part) && !new[] { "Draft", "Drafts", "Bin", "Trash", "Deleted", "Deleted Items", "Deleted Messages", "Sent", "Sent Items", "Sent Mail", "Sent Messages" }
+            .Contains(part, StringComparer.OrdinalIgnoreCase));
+
     public static bool MarksMovedMessagesRead(string name) =>
         name.Equals("Trash", StringComparison.OrdinalIgnoreCase) ||
         name.Equals("Bin", StringComparison.OrdinalIgnoreCase);

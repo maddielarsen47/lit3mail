@@ -38,9 +38,9 @@ internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing
     private sealed record PreviewStructure(BodyPartText? Text, BodyPartText? Html,
         BodyPartBasic[] InlineParts, IReadOnlyList<MailAttachmentInfo> Attachments);
 
-    private async Task ConnectAsync(MailService client, MailEndpoint endpoint, CancellationToken token)
+    private async Task ConnectAsync(MailService client, MailEndpoint endpoint, CancellationToken token, int timeoutMilliseconds = 30000)
     {
-        client.Timeout = 30000;
+        client.Timeout = timeoutMilliseconds;
         try
         {
             await client.ConnectAsync(endpoint.Host, endpoint.Port,
@@ -89,6 +89,9 @@ internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing
                 var match = candidates.FirstOrDefault(folder => folder.Attributes.HasFlag(attribute));
                 if (match is null && !gmail)
                     match = candidates.FirstOrDefault(folder => string.Equals(folder.Name, name, StringComparison.OrdinalIgnoreCase));
+                if (match is null && !gmail && name == "Sent")
+                    match = candidates.FirstOrDefault(folder => new[] { "Sent Items", "Sent Messages", "Sent Mail" }
+                        .Contains(folder.Name, StringComparer.OrdinalIgnoreCase));
                 if (match is not null)
                     folders.TryAdd(name, match);
             }
@@ -136,9 +139,7 @@ internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing
         var counts = new Dictionary<string, FolderCount>();
         bool listStatus = client.Capabilities.HasFlag(ImapCapabilities.ListStatus);
         const StatusItems countItems = StatusItems.Count | StatusItems.Unread;
-        var labels = SupportsGmailLabels(client)
-            ? await ListPersonalFoldersAsync(client, listStatus ? countItems : StatusItems.None, token)
-            : null;
+        var labels = await ListPersonalFoldersAsync(client, listStatus ? countItems : StatusItems.None, token);
         var standard = await FindFoldersAsync(client, token, listedFolders: labels);
         foreach (var (name, folder) in standard)
         {
@@ -154,7 +155,7 @@ internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing
                 if (!CanOpenFolder(folder) || folder.Attributes.HasFlag(FolderAttributes.Inbox) ||
                     IsExcludedGmailFolder(folder) || standardNames.Contains(folder.FullName))
                     continue;
-                counts[GmailLabelPrefix + folder.FullName] = new(folder.Unread, folder.Count, folder.FullName, listStatus);
+                counts[SupportsGmailLabels(client) ? GmailLabelPrefix + folder.FullName : folder.FullName] = new(folder.Unread, folder.Count, folder.FullName, listStatus);
             }
         }
         return counts;
@@ -169,56 +170,95 @@ internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing
         return new FolderCount(inbox.Unread, inbox.Count);
     }
 
-    internal readonly record struct InboxPosition(uint Validity, uint NextUid, DateTimeOffset CheckedAt);
-    internal sealed record InboxArrivalPreview(Guid MessageId, DateTimeOffset ArrivalTime, string? Subject, string? Text);
+    internal readonly record struct FolderPosition(uint Validity, uint NextUid, DateTimeOffset CheckedAt);
+    internal sealed record ArrivalPreview(Guid MessageId, DateTimeOffset ArrivalTime, string? Subject, string? Text);
 
-    public async Task<(InboxPosition? Position, int Arrivals, InboxArrivalPreview? Preview)> CheckInboxArrivalsAsync(
-        InboxPosition? previous, DateTimeOffset? notifyAfter, CancellationToken token)
+    internal sealed record FolderArrival(string Folder, int Count, ArrivalPreview? Preview, bool HasUnread, IReadOnlySet<Guid> MessageIds);
+
+    public async Task<(Dictionary<string, FolderPosition> Positions, IReadOnlyList<FolderArrival> Arrivals)> CheckFolderArrivalsAsync(
+        IReadOnlyDictionary<string, FolderPosition> previous, DateTimeOffset? notifyAfter, CancellationToken token)
     {
         using var client = new ImapClient();
         await ConnectAsync(client, incoming, token);
-        var inbox = client.Inbox;
-        var checkedAt = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-        await inbox.StatusAsync(StatusItems.UidValidity | StatusItems.UidNext, token);
-        if (inbox.UidNext is not { IsValid: true } next || inbox.UidValidity == 0)
-            return (previous, 0, null);
-
-        var current = new InboxPosition(inbox.UidValidity, next.Id, checkedAt);
-        if (notifyAfter is not { } since || previous is not { } old ||
-            old.Validity != current.Validity || old.NextUid >= current.NextUid)
-            return (current, 0, null);
-
-        await inbox.OpenAsync(FolderAccess.ReadOnly, token);
-        if (inbox.UidValidity != current.Validity)
-            return (null, 0, null);
-        var range = new UniqueIdRange(new UniqueId(old.NextUid), new UniqueId(current.NextUid - 1));
-        var earliestArrival = since > old.CheckedAt ? since : old.CheckedAt;
-        var candidates = await inbox.SearchAsync(SearchQuery.Uids(range).And(SearchQuery.NotDraft)
-            .And(SearchQuery.DeliveredAfter(earliestArrival.UtcDateTime.Date.AddDays(-1))), token);
-        var arrivals = new List<UniqueId>();
-        foreach (var batch in candidates.Chunk(100))
+        var listed = await ListPersonalFoldersAsync(client, StatusItems.None, token);
+        var standard = await FindFoldersAsync(client, token, listedFolders: listed);
+        var positions = new Dictionary<string, FolderPosition>();
+        var arrivals = new List<FolderArrival>();
+        var folders = standard.Values.Concat(listed).DistinctBy(folder => folder.FullName).ToArray();
+        var excluded = folders.Where(folder =>
+            !AllowsArrivalReminder(folder.FullName.Replace(folder.DirectorySeparator, '/'), folder.Attributes) ||
+            standard.Any(pair => pair.Value.FullName == folder.FullName && !MailFolders.AllowsArrivalReminder(pair.Key)))
+            .ToArray();
+        foreach (var folder in folders)
         {
-            var summaries = await inbox.FetchAsync(batch, MessageSummaryItems.UniqueId | MessageSummaryItems.InternalDate, token);
-            // A move can assign a new UID while retaining the original delivery time.
-            arrivals.AddRange(summaries.Where(item => item.InternalDate >= earliestArrival).Select(item => item.UniqueId));
+            if (!CanOpenFolder(folder) || excluded.Any(parent => folder.FullName == parent.FullName ||
+                folder.FullName.StartsWith(parent.FullName + parent.DirectorySeparator, StringComparison.Ordinal)))
+                continue;
+            string name = standard.FirstOrDefault(pair => pair.Value.FullName == folder.FullName).Key
+                ?? (SupportsGmailLabels(client) ? GmailLabelPrefix + folder.FullName : folder.FullName);
+            FolderPosition? old = previous.TryGetValue(name, out var position) ? position : null;
+            var result = await CheckFolderArrivalsAsync(folder, old, notifyAfter, token);
+            if (result.Position is { } current)
+                positions[name] = current;
+            if (result.Arrivals > 0)
+                arrivals.Add(new(name, result.Arrivals, result.Preview, result.HasUnread, result.MessageIds));
         }
-        var preview = arrivals.Count == 0 ? null : await ReadArrivalPreviewAsync(inbox, arrivals.Max(), token)
-            ?? new InboxArrivalPreview(RegisterMessage(inbox, arrivals.Max()), checkedAt, null, null);
-        return (current, arrivals.Count, preview);
+        return (positions, arrivals);
     }
 
-    private async Task<InboxArrivalPreview?> ReadArrivalPreviewAsync(
-        IMailFolder inbox, UniqueId uid, CancellationToken token)
+    internal static bool AllowsArrivalReminder(string name, FolderAttributes attributes) =>
+        (attributes & (FolderAttributes.Drafts | FolderAttributes.Trash | FolderAttributes.Junk |
+            FolderAttributes.Sent | FolderAttributes.All | FolderAttributes.Important | FolderAttributes.Flagged)) == 0 &&
+        MailFolders.AllowsArrivalReminder(name) && !IsExcludedGmailLabel(name);
+
+    private async Task<(FolderPosition? Position, int Arrivals, ArrivalPreview? Preview, bool HasUnread, IReadOnlySet<Guid> MessageIds)> CheckFolderArrivalsAsync(
+        IMailFolder folder, FolderPosition? previous, DateTimeOffset? notifyAfter, CancellationToken token)
+    {
+        var checkedAt = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        await folder.StatusAsync(StatusItems.UidValidity | StatusItems.UidNext, token);
+        if (folder.UidNext is not { IsValid: true } next || folder.UidValidity == 0)
+            return (previous, 0, null, false, new HashSet<Guid>());
+
+        var current = new FolderPosition(folder.UidValidity, next.Id, checkedAt);
+        if (notifyAfter is not { } since || previous is not { } old ||
+            old.Validity != current.Validity || old.NextUid >= current.NextUid)
+            return (current, 0, null, false, new HashSet<Guid>());
+
+        await folder.OpenAsync(FolderAccess.ReadOnly, token);
+        if (folder.UidValidity != current.Validity)
+            return (null, 0, null, false, new HashSet<Guid>());
+        var range = new UniqueIdRange(new UniqueId(old.NextUid), new UniqueId(current.NextUid - 1));
+        var earliestArrival = since > old.CheckedAt ? since : old.CheckedAt;
+        var candidates = await folder.SearchAsync(SearchQuery.Uids(range).And(SearchQuery.NotDraft).And(SearchQuery.NotSeen)
+            .And(SearchQuery.DeliveredAfter(earliestArrival.UtcDateTime.Date.AddDays(-1))), token);
+        var arrivals = new List<UniqueId>();
+        bool hasUnread = false;
+        foreach (var batch in candidates.Chunk(100))
+        {
+            var summaries = await folder.FetchAsync(batch, MessageSummaryItems.UniqueId | MessageSummaryItems.InternalDate | MessageSummaryItems.Flags, token);
+            // A move can assign a new UID while retaining the original delivery time.
+            var recent = summaries.Where(item => item.InternalDate >= earliestArrival && item.Flags is { } flags &&
+                (flags & (MessageFlags.Seen | MessageFlags.Draft)) == 0).ToArray();
+            arrivals.AddRange(recent.Select(item => item.UniqueId));
+            hasUnread |= recent.Any(item => item.Flags is { } flags && !flags.HasFlag(MessageFlags.Seen));
+        }
+        var preview = arrivals.Count == 0 ? null : await ReadArrivalPreviewAsync(folder, arrivals.Max(), token)
+            ?? new ArrivalPreview(RegisterMessage(folder, arrivals.Max()), checkedAt, null, null);
+        return (current, arrivals.Count, preview, hasUnread, arrivals.Select(uid => RegisterMessage(folder, uid)).ToHashSet());
+    }
+
+    private async Task<ArrivalPreview?> ReadArrivalPreviewAsync(
+        IMailFolder folder, UniqueId uid, CancellationToken token)
     {
         const int maxSnippetBytes = 8192;
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(TimeSpan.FromSeconds(2));
         IMessageSummary? summary = null;
-        Guid messageId = RegisterMessage(inbox, uid);
+        Guid messageId = RegisterMessage(folder, uid);
         try
         {
             var items = MessageSummaryItems.Envelope | MessageSummaryItems.InternalDate | MessageSummaryItems.BodyStructure;
-            summary = (await inbox.FetchAsync([uid], items, timeout.Token)).FirstOrDefault();
+            summary = (await folder.FetchAsync([uid], items, timeout.Token)).FirstOrDefault();
             if (summary is null)
                 return null;
 
@@ -238,7 +278,7 @@ internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing
         {
             if (part is null || part.IsAttachment)
                 return null;
-            using var stream = await inbox.GetStreamAsync(uid, PreviewSection(part), 0, maxSnippetBytes, timeout.Token);
+            using var stream = await folder.GetStreamAsync(uid, PreviewSection(part), 0, maxSnippetBytes, timeout.Token);
             return DecodePreviewText(part, stream);
         }
     }
@@ -281,18 +321,16 @@ internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing
             return [];
 
         await remote.OpenAsync(FolderAccess.ReadOnly, token);
-        var terms = Regex.Matches(query, "\"([^\"]*)\"|[^\\s\"]+")
-            .Select(match => match.Groups[1].Success ? match.Groups[1].Value : match.Value)
-            .Where(term => !string.IsNullOrWhiteSpace(term))
-            .ToArray();
-
+        var parsed = MailSearch.Parse(query);
+        if (!parsed.Valid)
+            return [];
         if (remote.Count == 0)
             return [];
 
         const MessageSummaryItems items = MessageSummaryItems.UniqueId | MessageSummaryItems.Envelope |
             MessageSummaryItems.Flags | MessageSummaryItems.InternalDate | MessageSummaryItems.BodyStructure;
         var request = new FetchRequest(items, [HeaderId.ReplyTo, HeaderId.References]);
-        if (terms.Length == 0 && publishBatch is not null && prioritizedMessage is { } target)
+        if (parsed.IsEmpty && publishBatch is not null && prioritizedMessage is { } target)
         {
             UniqueId uid;
             if (messages.TryGetValue(target, out var location) && location.Folder == remote.FullName &&
@@ -313,7 +351,7 @@ internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing
             }
         }
         const int FirstBatchSize = 50;
-        if (terms.Length == 0 && publishBatch is not null && remote.Count > FirstBatchSize)
+        if (parsed.IsEmpty && publishBatch is not null && remote.Count > FirstBatchSize)
         {
             var newest = await remote.FetchAsync(remote.Count - FirstBatchSize, -1, request, token);
             var results = ConvertSummaries(remote, folder, newest, newest.Count).ToList();
@@ -339,14 +377,14 @@ internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing
         }
 
         IList<IMessageSummary> summaries;
-        if (terms.Length == 0)
+        if (parsed.IsEmpty)
         {
             int start = limit is { } max ? Math.Max(0, remote.Count - max) : 0;
             summaries = await remote.FetchAsync(start, -1, request, token);
         }
         else
         {
-            var criteria = terms.Select<string, SearchQuery>(SearchQuery.MessageContains).Aggregate((left, right) => left.And(right));
+            var criteria = parsed.ServerCriteria();
             var uids = (await remote.SearchAsync(criteria, token)).ToList();
             if (cachedSearchMatches is not null)
             {
@@ -372,7 +410,8 @@ internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing
                 {
                     int count = Math.Min(offset == 0 ? FirstBatchSize : 200, ordered.Length - offset);
                     var fetched = await remote.FetchAsync(new ArraySegment<UniqueId>(ordered, offset, count), request, token);
-                    var batch = ConvertSummaries(remote, folder, fetched, Math.Max(0, LocalDatabase.FolderCacheLimit - offset));
+                    var batch = await FilterSearchResultsAsync(remote, fetched,
+                        ConvertSummaries(remote, folder, fetched, Math.Max(0, LocalDatabase.FolderCacheLimit - offset)), parsed, token);
                     results.AddRange(batch);
                     if (batch.Length > 0)
                         publishBatch(batch);
@@ -382,7 +421,41 @@ internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing
             }
             summaries = await remote.FetchAsync(uids, request, token);
         }
-        return ConvertSummaries(remote, folder, summaries, LocalDatabase.FolderCacheLimit);
+        return await FilterSearchResultsAsync(remote, summaries,
+            ConvertSummaries(remote, folder, summaries, LocalDatabase.FolderCacheLimit), parsed, token);
+    }
+
+    private static async Task<MailSummary[]> FilterSearchResultsAsync(IMailFolder folder, IList<IMessageSummary> fetched,
+        MailSummary[] summaries, MailSearch.Query parsed, CancellationToken token)
+    {
+        if (parsed.IsEmpty)
+            return summaries;
+        var matches = new List<MailSummary>();
+        for (int index = 0; index < summaries.Length; index++)
+        {
+            token.ThrowIfCancellationRequested();
+            var mail = summaries[index];
+            if (!parsed.MatchesHeaders(mail))
+                continue;
+            var missing = parsed.MissingBodyTerms(mail);
+            if (missing.Length == 0)
+            {
+                matches.Add(mail);
+                continue;
+            }
+            // IMAP servers may tokenize quoted text. Confirm the literal phrase in decoded
+            // visible text, just as the local cache does, before publishing server results.
+            var remote = fetched[index];
+            var (text, _) = await ReadTextPartAsync(folder, remote.UniqueId, remote.TextBody, token);
+            if (text is null)
+            {
+                var (html, _) = await ReadTextPartAsync(folder, remote.UniqueId, remote.HtmlBody, token);
+                text = html is null ? "" : ReadHtmlAsText(html);
+            }
+            if (MailSearch.BodyMatches(text, missing))
+                matches.Add(mail);
+        }
+        return matches.ToArray();
     }
 
     private async Task<IMailFolder?> ResolveFolderAsync(ImapClient client, string folder, CancellationToken token)
@@ -407,6 +480,11 @@ internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing
         else
             remote = folder == "Inbox" ? client.Inbox :
                 (await FindFoldersAsync(client, token, folder)).GetValueOrDefault(folder);
+        if (remote is null && !folder.StartsWith(GmailLabelPrefix, StringComparison.Ordinal))
+        {
+            try { remote = await client.GetFolderAsync(folder, token); }
+            catch (FolderNotFoundException) { return null; }
+        }
         return remote is not null && CanOpenFolder(remote) ? remote : null;
     }
 
@@ -951,8 +1029,13 @@ internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing
 
         await source.OpenAsync(FolderAccess.ReadWrite, token);
         var uids = await ResolveMessageUidsAsync(source, ids, token);
-        await source.AddFlagsAsync(uids, MessageFlags.Deleted | MessageFlags.Seen, true, token);
-        await source.ExpungeAsync(uids, token);
+        uint sourceValidity = source.UidValidity;
+        await CompleteMessageRemovalAsync(async cancellation =>
+        {
+            await source.AddFlagsAsync(uids, MessageFlags.Deleted | MessageFlags.Seen, true, cancellation);
+            await source.ExpungeAsync(uids, cancellation);
+            return new MessageMoveResult(true);
+        }, cancellation => AreSourceMessagesAbsentAsync(source.FullName, sourceValidity, uids, cancellation), token);
         foreach (Guid id in ids)
             messages.TryRemove(id, out _);
         return new(true);
@@ -984,43 +1067,84 @@ internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing
         var uids = await ResolveMessageUidsAsync(source, ids, token);
         bool markRead = MailFolders.MarksMovedMessagesRead(destinationFolder) ||
             MailFolders.MarksMovedMessagesRead(destination.Name);
-        var moved = await source.MoveToAsync(uids, destination, token);
-        bool markedRead = false;
-        if (markRead && moved.Count == uids.Count)
+        uint sourceValidity = source.UidValidity;
+        var result = await CompleteMessageRemovalAsync(async cancellation =>
         {
-            try
+            var moved = await source.MoveToAsync(uids, destination, cancellation);
+            bool markedRead = false;
+            if (markRead && moved.Count == uids.Count)
             {
-                await destination.OpenAsync(FolderAccess.ReadWrite, token);
-                var movedUids = moved.Destination.ToList();
-                if (movedUids.All(uid => uid.Validity == 0 || uid.Validity == destination.UidValidity))
+                try
                 {
-                    await destination.AddFlagsAsync(movedUids, MessageFlags.Seen, true, token);
-                    markedRead = true;
+                    await destination.OpenAsync(FolderAccess.ReadWrite, cancellation);
+                    var movedUids = moved.Destination.ToList();
+                    if (movedUids.All(uid => uid.Validity == 0 || uid.Validity == destination.UidValidity))
+                    {
+                        await destination.AddFlagsAsync(movedUids, MessageFlags.Seen, true, cancellation);
+                        markedRead = true;
+                    }
+                }
+                catch (Exception error)
+                {
+                    // The move already succeeded. A later refresh can read the destination flags.
+                    System.Diagnostics.Debug.WriteLine($"Could not confirm the destination read flag ({error.GetType().Name}).");
                 }
             }
-            catch (Exception error)
+            var destinationIds = new Dictionary<Guid, Guid>();
+            foreach (var pair in moved)
             {
-                // The move already succeeded. A later refresh can read the destination flags.
-                System.Diagnostics.Debug.WriteLine($"Could not confirm the destination read flag ({error.GetType().Name}).");
+                var uid = pair.Value;
+                uint validity = uid.Validity == 0 ? destination.UidValidity : uid.Validity;
+                if (validity == 0)
+                    continue;
+                var sourceId = MessageIdFor(source, pair.Key);
+                var id = MessageIdFor(destination.FullName, validity, uid);
+                destinationIds[sourceId] = id;
+                messages.TryAdd(id, (destination.FullName, validity, uid));
+                if (TryGetPreviewStructure(sourceId, out var structure) && structure is not null)
+                    RememberPreviewStructure(id, structure);
             }
-        }
-        var destinationIds = new Dictionary<Guid, Guid>();
-        foreach (var pair in moved)
-        {
-            var uid = pair.Value;
-            uint validity = uid.Validity == 0 ? destination.UidValidity : uid.Validity;
-            if (validity == 0)
-                continue;
-            var sourceId = MessageIdFor(source, pair.Key);
-            var id = MessageIdFor(destination.FullName, validity, uid);
-            destinationIds[sourceId] = id;
-            messages.TryAdd(id, (destination.FullName, validity, uid));
-            if (TryGetPreviewStructure(sourceId, out var structure) && structure is not null)
-                RememberPreviewStructure(id, structure);
-        }
+            return new MessageMoveResult(markedRead, destinationIds);
+        }, cancellation => AreSourceMessagesAbsentAsync(source.FullName, sourceValidity, uids, cancellation), token);
         foreach (Guid id in ids)
             messages.TryRemove(id, out _);
-        return new(markedRead, destinationIds);
+        return result;
+    }
+
+    internal static async Task<MessageMoveResult> CompleteMessageRemovalAsync(
+        Func<CancellationToken, Task<MessageMoveResult>> remove,
+        Func<CancellationToken, Task<bool>> confirmAbsent, CancellationToken token)
+    {
+        try { return await remove(token); }
+        catch (Exception error) when (!token.IsCancellationRequested)
+        {
+            System.Diagnostics.Debug.WriteLine($"Message removal needs confirmation ({error.GetType().Name}).");
+            using var confirmation = CancellationTokenSource.CreateLinkedTokenSource(token);
+            confirmation.CancelAfter(TimeSpan.FromSeconds(15));
+            try
+            {
+                if (await confirmAbsent(confirmation.Token))
+                    return new(false); // Source removal confirmed; refresh destination counts and IDs normally.
+            }
+            catch (Exception confirmationError)
+            {
+                System.Diagnostics.Debug.WriteLine($"Could not confirm message removal ({confirmationError.GetType().Name}).");
+            }
+            throw; // Keep the original failure when the server cannot confirm removal.
+        }
+    }
+
+    private async Task<bool> AreSourceMessagesAbsentAsync(string folderName, uint expectedValidity,
+        IList<UniqueId> uids, CancellationToken token)
+    {
+        using var client = new ImapClient();
+        await ConnectAsync(client, incoming, token);
+        var source = await client.GetFolderAsync(folderName, token);
+        await source.OpenAsync(FolderAccess.ReadOnly, token);
+        if (source.UidValidity != expectedValidity || uids.Count == 0)
+            return false;
+        var remaining = await source.SearchAsync(SearchQuery.Uids(uids), token);
+        return remaining.Count == 0;
     }
 
     private async Task<IList<UniqueId>> ResolveMessageUidsAsync(IMailFolder source, IReadOnlyCollection<Guid> ids,
@@ -1100,15 +1224,88 @@ internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing
     {
         string messageId = MimeKit.Utils.MimeUtils.GenerateMessageId();
         using var message = await Task.Run(() => CreateOutgoingMessage(mail, messageId, draft: true), token);
+        Guid? pendingReplacement = replacing;
+        return await CompleteDraftSaveAsync(async (allowAppend, cancellation) =>
+        {
+            var saved = await SaveDraftCopyAsync(message, messageId, mail, pendingReplacement, allowAppend, cancellation);
+            if (saved.Replaced)
+                pendingReplacement = null;
+            return saved;
+        }, token);
+    }
+
+    internal static async Task<DraftSaveResult> CompleteDraftSaveAsync(
+        Func<bool, CancellationToken, Task<DraftSaveResult>> saveCopy, CancellationToken token)
+    {
+        DraftSaveResult? accepted = null;
+        Exception? failure = null;
+        using var saveTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        saveTimeout.CancelAfter(TimeSpan.FromSeconds(45));
+        try
+        {
+            accepted = await saveCopy(true, saveTimeout.Token);
+            if (accepted.Summary is not null)
+                return accepted;
+        }
+        catch (Exception error) when (!token.IsCancellationRequested)
+        {
+            failure = error;
+            System.Diagnostics.Debug.WriteLine($"Draft save confirmation needed ({error.GetType().Name}).");
+        }
+
+        if (!token.IsCancellationRequested)
+        {
+            using var confirmationTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+            confirmationTimeout.CancelAfter(TimeSpan.FromSeconds(15));
+            try
+            {
+                // Reuse the same Message-ID and only search. An uncertain APPEND must not be repeated.
+                var confirmed = await saveCopy(false, confirmationTimeout.Token);
+                return accepted is { Replaced: true } ? confirmed with { Replaced = true } : confirmed;
+            }
+            catch (Exception error) when (!token.IsCancellationRequested)
+            {
+                failure = error;
+                System.Diagnostics.Debug.WriteLine($"Draft confirmation failed ({error.GetType().Name}).");
+            }
+        }
+        // A successful APPEND remains a server save even if its UID cannot yet be found.
+        if (accepted is not null)
+            return accepted;
+        token.ThrowIfCancellationRequested();
+        throw new IOException("Could not confirm the draft on the mail server.", failure);
+    }
+
+    private async Task<DraftSaveResult> SaveDraftCopyAsync(MimeMessage message, string messageId, OutgoingMail mail,
+        Guid? replacing, bool allowAppend, CancellationToken token)
+    {
         using var client = new ImapClient();
-        await ConnectAsync(client, incoming, token);
+        await ConnectAsync(client, incoming, token, timeoutMilliseconds: 45000);
         var drafts = (await FindFoldersAsync(client, token, "Drafts")).GetValueOrDefault("Drafts")
             ?? throw new InvalidOperationException("Lit3Mail could not find the server's Drafts folder.");
         await drafts.OpenAsync(FolderAccess.ReadWrite, token);
 
         var options = FormatOptions.Default.Clone();
         options.HiddenHeaders.Remove(HeaderId.Bcc);
-        UniqueId? uid = await drafts.AppendAsync(options, message, MessageFlags.Draft | MessageFlags.Seen, token);
+        UniqueId? uid;
+        if (allowAppend)
+            uid = await drafts.AppendAsync(options, message, MessageFlags.Draft, token);
+        else
+        {
+            uid = null;
+            foreach (int delay in new[] { 0, 500, 1000, 2000 })
+            {
+                if (delay > 0)
+                    await Task.Delay(delay, token);
+                var matches = await drafts.SearchAsync(SearchQuery.HeaderContains("Message-ID", $"<{messageId}>"), token);
+                if (matches.Count == 0)
+                    continue;
+                uid = matches[^1];
+                break;
+            }
+            if (uid is null)
+                throw new IOException("The server draft could not be found after reconnecting.");
+        }
         bool replaced = false;
         string? warning = null;
         // The new copy is already saved. Failure to locate it or remove the previous copy is separate.
@@ -1138,7 +1335,7 @@ internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing
         }
 
         var summary = uid is { } id
-            ? new MailSummary(RegisterMessage(drafts, id), "Drafts", true, false, mail.Files is { Count: > 0 }, mail.Subject, mail.To,
+            ? new MailSummary(RegisterMessage(drafts, id), "Drafts", false, false, mail.Files is { Count: > 0 }, mail.Subject, mail.To,
                 message.Date.LocalDateTime, mail.From, Addresses(message.To), Addresses(message.Cc), mail.ReplyTo,
                 BccAddresses: Addresses(message.Bcc), ExplicitReplyToAddresses: Addresses(message.ReplyTo),
                 ReplyThread: CreateReplyHeaders(message.MessageId, string.Join(" ", message.References.Select(id => $"<{id}>")), message.InReplyTo))
@@ -1203,16 +1400,40 @@ internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing
         }
 
         // SMTP has accepted the message. A failure to file the copy must never cause a resend.
+        return await CompleteSentCopyAsync((allowAppend, cancellation) =>
+            FileSentCopyAsync(message, messageId, mail, allowAppend, cancellation), token);
+    }
+
+    internal static async Task<SentMailResult> CompleteSentCopyAsync(
+        Func<bool, CancellationToken, Task<SentMailResult>> fileCopy, CancellationToken token)
+    {
         using var filingTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-        filingTimeout.CancelAfter(TimeSpan.FromSeconds(5));
+        filingTimeout.CancelAfter(TimeSpan.FromSeconds(45));
         try
         {
-            return await FileSentCopyAsync(message, messageId, mail, filingTimeout.Token);
+            return await fileCopy(true, filingTimeout.Token);
         }
-        catch (Exception)
+        catch (Exception error)
         {
-            return new(null, "Message sent. Lit3Mail could not confirm the copy in Sent.");
+            System.Diagnostics.Debug.WriteLine($"Sent-copy filing failed ({error.GetType().Name}): {error.Message}");
         }
+
+        if (!token.IsCancellationRequested)
+        {
+            // APPEND may have succeeded before a connection dropped. Reconnect and only search;
+            // repeating APPEND could create a duplicate copy, and SMTP must never run again here.
+            using var confirmationTimeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+            confirmationTimeout.CancelAfter(TimeSpan.FromSeconds(15));
+            try
+            {
+                return await fileCopy(false, confirmationTimeout.Token);
+            }
+            catch (Exception error)
+            {
+                System.Diagnostics.Debug.WriteLine($"Sent-copy confirmation failed ({error.GetType().Name}): {error.Message}");
+            }
+        }
+        return new(null, "Message sent successfully. The Sent copy could not be confirmed. Check Sent before saving another copy; do not resend the email.");
     }
 
     private static MimeMessage CreateOutgoingMessage(OutgoingMail mail, string messageId, bool draft = false)
@@ -1246,7 +1467,7 @@ internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing
         return options;
     }
 
-    private async Task<SentMailResult> FileSentCopyAsync(MimeMessage message, string messageId, OutgoingMail mail, CancellationToken token)
+    private async Task<SentMailResult> FileSentCopyAsync(MimeMessage message, string messageId, OutgoingMail mail, bool allowAppend, CancellationToken token)
     {
         using var imap = new ImapClient();
         await ConnectAsync(imap, incoming, token);
@@ -1261,10 +1482,10 @@ internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing
         bool gmailFilesCopy = string.Equals(incoming.Host, "imap.gmail.com", StringComparison.OrdinalIgnoreCase) &&
             string.Equals(outgoing.Host, "smtp.gmail.com", StringComparison.OrdinalIgnoreCase) &&
             string.Equals(incoming.User, outgoing.User, StringComparison.OrdinalIgnoreCase);
-        if (uid is null && gmailFilesCopy)
+        if (uid is null)
         {
-            // Gmail SMTP files its own copy. Allow time for the IMAP view to catch up.
-            foreach (int delay in new[] { 250, 500 })
+            // Allow server-filed copies and a previous uncertain APPEND to become searchable.
+            foreach (int delay in new[] { 250, 750, 1500 })
             {
                 await Task.Delay(delay, token);
                 matches = await sent.SearchAsync(criteria, token);
@@ -1274,11 +1495,13 @@ internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing
                 break;
             }
 
-            if (uid is null)
-                return new(null);
         }
-        else if (uid is null)
+        if (uid is null)
         {
+            if (gmailFilesCopy)
+                return new(null); // Gmail SMTP is responsible for filing its copy.
+            if (!allowAppend)
+                return new(null, "Message sent successfully. The Sent copy could not be confirmed. Check Sent before saving another copy; do not resend the email.");
             uid = await sent.AppendAsync(message, MessageFlags.Seen, token);
         }
 

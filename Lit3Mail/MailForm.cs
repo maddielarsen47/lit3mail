@@ -16,6 +16,7 @@ public partial class MailForm : Form, IMessageFilter
     private bool showingCachedFolder;
     private FolderEntry? loadedUnfilteredFolder;
     private bool suppressSearchReload;
+    private bool preserveSearchOnFolderChange;
     private Guid? selectedMessageId;
     private bool selectionMade;
     private MailSummary? SelectedMessage
@@ -67,6 +68,11 @@ public partial class MailForm : Form, IMessageFilter
         Text = "Clear search", AccessibleName = "Clear search", Dock = DockStyle.Right,
         AutoSize = true, FlatStyle = FlatStyle.Flat, Visible = false
     };
+    private readonly Button searchHelp = new()
+    {
+        Text = "?", AccessibleName = "Search help", Dock = DockStyle.Right, Width = 28,
+        FlatStyle = FlatStyle.Flat, TextAlign = ContentAlignment.MiddleCenter
+    };
     private readonly CheckBox exact = new()
     {
         Text = "Exact", AccessibleName = "Exact phrase search",
@@ -91,6 +97,12 @@ public partial class MailForm : Form, IMessageFilter
         Text = "▴", AccessibleName = "Hide email list",
         Dock = DockStyle.Right, Width = 28, FlatStyle = FlatStyle.Flat,
         UseVisualStyleBackColor = false, Margin = Padding.Empty
+    };
+    private readonly Button findSentBySubject = new()
+    {
+        AccessibleName = "Find sent emails with this subject", Tag = ToolbarIcon.Send,
+        Dock = DockStyle.Right, Width = 28, FlatStyle = FlatStyle.Flat,
+        UseVisualStyleBackColor = false, Margin = Padding.Empty, Visible = false, Enabled = false
     };
     private readonly Label activeSearch = new()
     {
@@ -172,6 +184,12 @@ public partial class MailForm : Form, IMessageFilter
         Text = "Back to Mail", Dock = DockStyle.Top, Height = 36, FlatStyle = FlatStyle.Flat,
         TextAlign = ContentAlignment.MiddleLeft, Tag = ToolbarIcon.Back, Padding = new Padding(22, 0, 0, 0)
     };
+    private readonly Label sidebarVersion = new()
+    {
+        Text = $"v{ReleaseUpdate.InstalledVersion}", AccessibleName = "App version",
+        Dock = DockStyle.Bottom, Height = 30, Padding = new Padding(0, 8, 0, 0),
+        TextAlign = ContentAlignment.MiddleLeft,
+    };
     private readonly Label folderHeading = new()
     {
         Text = "Folders", Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(10, 0, 0, 6)
@@ -245,7 +263,7 @@ public partial class MailForm : Form, IMessageFilter
         using var iconStream = typeof(MailForm).Assembly.GetManifestResourceStream("Lit3Mail.Envelope.ico")!;
         var envelopeIcon = new Icon(iconStream);
         Icon = envelopeIcon;
-        Text = "Lit3Mail";
+        Text = "Lit3Mail - Simple email client";
         ClientSize = new Size(1040, 650);
         MinimumSize = new Size(720, 440);
         var uiFont = new Font("Segoe UI", 10);
@@ -267,6 +285,9 @@ public partial class MailForm : Form, IMessageFilter
         var searchStatusFont = new Font(uiFont, FontStyle.Italic);
         searchStatus.Font = searchStatusFont;
         searchStatus.Disposed += (_, _) => searchStatusFont.Dispose();
+        var versionFont = new Font(uiFont, FontStyle.Italic);
+        sidebarVersion.Font = versionFont;
+        sidebarVersion.Disposed += (_, _) => versionFont.Dispose();
         checkMail.Font = refreshFont;
         hints.SetToolTip(checkMail, "Check for Mail");
         EventHandler? releaseResources = null;
@@ -330,6 +351,7 @@ public partial class MailForm : Form, IMessageFilter
         sidebar.Controls.Add(sidebarTheme);
         sidebar.Controls.Add(updateNoticeSpacing);
         sidebar.Controls.Add(updateNotice);
+        sidebar.Controls.Add(sidebarVersion);
         mailLayout.Panel1.Controls.Add(sidebar);
         mailLayout.Panel2.Controls.Add(mailPane);
         // Give the grid its own viewport between the docked search and status controls.
@@ -342,24 +364,32 @@ public partial class MailForm : Form, IMessageFilter
             offlineIndicator.MaximumSize = new Size(mailPane.Panel1.ClientSize.Width, 0);
         mailPane.Panel1.Controls.Add(composeOperationBar);
         messageSelectionBar.Controls.Add(messageSelectionCount);
+        messageSelectionBar.Controls.Add(findSentBySubject);
         messageSelectionBar.Controls.Add(popOutPreview);
         messageSelectionBar.Controls.Add(toggleMessageList);
         hints.SetToolTip(popOutPreview, "Open email in a new window");
         popOutPreview.Click += (_, _) => PopOutPreview();
+        hints.SetToolTip(findSentBySubject, "Search Sent for this email's subject");
+        findSentBySubject.Click += (_, _) => OpenSentSubjectSearch();
         mailPane.Panel1.Controls.Add(messageSelectionBar);
         messages.SelectionChanged += (_, _) =>
             UpdateMessageSelectionCount();
         searchBar.Controls.Add(CreateTextField(search));
         searchBar.Controls.Add(clearSearch);
         searchBar.Controls.Add(exact);
+        searchBar.Controls.Add(searchHelp);
+        hints.SetToolTip(searchHelp, "How to search mail");
+        searchHelp.Click += (_, _) => SearchHelpWindow.ShowGuide(this);
         hints.SetToolTip(clearSearch, "Clear search (Escape in the search box)");
         hints.SetToolTip(exact, "Match an exact phrase");
+        hints.SetToolTip(search, "Combine from:, to:, subject:, after:YYYY-MM-DD, before:YYYY-MM-DD, or date:YYYY-MM-DD..YYYY-MM-DD. Use quotes for exact phrases.");
         mailPane.Panel1.Controls.Add(searchStatus);
         mailPane.Panel1.Controls.Add(activeSearch);
         mailPane.Panel1.Controls.Add(searchBar);
         var previewMenu = new ContextMenuStrip();
         var copyPreview = previewMenu.Items.Add("Copy", null, (_, _) => previewBody.Copy());
         previewMenu.Opening += (_, _) => copyPreview.Enabled = previewBody.SelectionLength > 0;
+        previewMenu.Items.Add("Find...", null, (_, _) => previewBody.ShowFind());
         previewBody.ContextMenuStrip = previewMenu;
         previewBody.Disposed += (_, _) => previewMenu.Dispose();
         preview.Controls.Add(previewBody);
@@ -593,9 +623,11 @@ public partial class MailForm : Form, IMessageFilter
         messages.CellPainting += PaintFlagIcon;
         search.TextChanged += async (_, _) =>
         {
-            exact.Checked = IsQuoted(search.Text.Trim());
+            var parsedSearch = MailSearch.Parse(search.Text);
+            exact.Checked = parsedSearch.HasExact;
             clearSearch.Visible = search.TextLength > 0;
-            activeSearch.Text = $"Search filter active: {search.Text.Trim()}";
+            activeSearch.Text = parsedSearch.Valid ? $"Search filter active: {search.Text.Trim()}" :
+                "Search is incomplete or invalid. Check quotes and dates (YYYY-MM-DD); select ? for help.";
             activeSearch.Visible = !string.IsNullOrWhiteSpace(search.Text);
             if (!suppressSearchReload)
                 await ShowFolder(SelectedMessage, debounce: search.TextLength > 0, clearingSearch: search.TextLength == 0);
@@ -608,7 +640,7 @@ public partial class MailForm : Form, IMessageFilter
         exact.Click += (_, _) =>
         {
             string query = search.Text.Trim();
-            search.Text = IsQuoted(query) ? query[1..^1] : "\"" + query + "\"";
+            search.Text = MailSearch.ToggleExact(query);
             search.Focus();
             search.SelectionStart = search.TextLength;
         };
@@ -659,6 +691,14 @@ public partial class MailForm : Form, IMessageFilter
             UpdateMessageSelectionCount();
             ++emlOpenVersion;
             selectedFolder = entry;
+            if (!preserveSearchOnFolderChange)
+            {
+                bool wasSuppressed = suppressSearchReload;
+                suppressSearchReload = true;
+                try { search.Clear(); }
+                finally { suppressSearchReload = wasSuppressed; }
+            }
+            UpdateMessageSelectionCount();
             UpdateFolderRemoteContentSetting();
             folders.Invalidate();
             loadedUnfilteredFolder = null;
@@ -723,6 +763,14 @@ public partial class MailForm : Form, IMessageFilter
                     LeaveSettings();
                     return;
                 }
+            }
+
+            if (!e.Cancel && !shutdownReady && !composeSession.OperationPending &&
+                composeWindow is { Visible: true } && NeedsComposeCloseDecision())
+            {
+                e.Cancel = true;
+                _ = SaveComposeBeforeExitAsync();
+                return;
             }
 
             if (!e.Cancel && !shutdownReady && !composeSession.OperationPending && HasUnsavedDrafts() && !ConfirmDiscardDrafts())
@@ -843,6 +891,7 @@ public partial class MailForm : Form, IMessageFilter
 
         BackColor = border;
         sidebar.BackColor = folders.BackColor = theme.BackColor = sidebarTheme.BackColor = composeFrom.BackColor = chrome;
+        sidebarVersion.ForeColor = muted;
         automaticRemoteContent.FlatAppearance.BorderColor = border;
         automaticRemoteContent.FlatAppearance.CheckedBackColor = selectedBackground;
         folderHeading.ForeColor = folders.ForeColor = theme.ForeColor = sidebarTheme.ForeColor = composeFrom.ForeColor = ink;
@@ -865,6 +914,7 @@ public partial class MailForm : Form, IMessageFilter
         messageSelectionBar.BackColor = messageSelectionCount.BackColor = surface;
         StyleButton(toggleMessageList, chrome, ink, border, selectedBackground, autoSize: false);
         StyleButton(popOutPreview, chrome, ink, border, selectedBackground, autoSize: false);
+        StyleButton(findSentBySubject, chrome, ink, border, selectedBackground, autoSize: false);
         toggleMessageList.TextAlign = ContentAlignment.MiddleCenter;
         batchBar.BackColor = batchStatus.BackColor = surface;
         composeOperationBar.BackColor = composeOperationStatus.BackColor = surface;
@@ -876,6 +926,8 @@ public partial class MailForm : Form, IMessageFilter
         exportMenu.Renderer = new ExportMenuRenderer(chrome, ink,
             SystemInformation.HighContrast ? SystemColors.GrayText : muted, border, selectedBackground, selectedText);
         folderMenu.Renderer = exportMenu.Renderer;
+        if (composeBody.ContextMenuStrip is { } editorMenu)
+            editorMenu.Renderer = exportMenu.Renderer;
         StyleButton(cancelExport, chrome, ink, border, selectedBackground);
         StyleButton(composeAddressDetails, chrome, ink, border, selectedBackground);
         foreach (var field in new[] { search, composeTo, composeCc, composeBcc, composeReplyTo, composeSubject })
@@ -912,6 +964,7 @@ public partial class MailForm : Form, IMessageFilter
         if (messages.Parent is { } messageViewport)
             messageViewport.BackColor = surface;
         StyleButton(exact, chrome, ink, border, selectedBackground);
+        StyleButton(searchHelp, chrome, ink, border, selectedBackground, autoSize: false);
         StyleButton(clearSearch, chrome, ink, border, selectedBackground);
         StyleButton(dismissComposeStatus, chrome, ink, border, selectedBackground);
         exact.TextAlign = ContentAlignment.MiddleCenter;
@@ -920,10 +973,28 @@ public partial class MailForm : Form, IMessageFilter
         EntryBorderTheme.Apply(this, border);
         if (composeWindow is not null)
             EntryBorderTheme.Apply(composeWindow, border);
-        ScrollbarTheme.Apply(this, darkTitleBar);
         foreach (var window in previewWindows)
             window.ApplyTheme(this);
+        foreach (var window in Application.OpenForms.Cast<Form>().Append(this)
+            .Concat(composeWindow is { } compose ? new[] { compose } : Array.Empty<Form>()).Distinct().ToArray())
+            WindowChromeTheme.Apply(window, darkTitleBar);
         folders.Invalidate();
+    }
+
+    private void OpenSentSubjectSearch()
+    {
+        if (SelectedFolder is not { Folder: "Inbox" } source || openedEml is not null ||
+            SelectedMessage is not { } message || string.IsNullOrWhiteSpace(message.Subject))
+            return;
+        suppressSearchReload = true;
+        try { search.Text = "subject:" + MailSearch.Quote(message.Subject.Trim()); }
+        finally { suppressSearchReload = false; }
+        if (mailPane.Panel1Collapsed)
+            toggleMessageList.PerformClick();
+        preserveSearchOnFolderChange = true;
+        try { SelectFolder(source.Account, "Sent"); }
+        finally { preserveSearchOnFolderChange = false; }
+        search.Focus();
     }
 
     private static int PreviewTextHeight(TextBox field, int width) =>
@@ -943,7 +1014,8 @@ public partial class MailForm : Form, IMessageFilter
         button.FlatStyle = FlatStyle.Flat;
         button.BackColor = background;
         button.ForeColor = ink;
-        button.FlatAppearance.BorderSize = 1;
+        button.FlatAppearance.BorderSize = button == findSentBySubject || button == popOutPreview ||
+            button == toggleMessageList ? 0 : 1;
         button.FlatAppearance.BorderColor = border;
         button.FlatAppearance.MouseOverBackColor = hover;
         button.FlatAppearance.MouseDownBackColor = hover;
@@ -966,6 +1038,13 @@ public partial class MailForm : Form, IMessageFilter
     {
         if (sender is ButtonBase button)
         {
+            if (button == findSentBySubject || button == popOutPreview || button == toggleMessageList)
+            {
+                int controlWidth = LogicalToDeviceUnits(36);
+                button.MinimumSize = new Size(controlWidth, button.MinimumSize.Height);
+                button.Width = controlWidth;
+                return;
+            }
             int width = ButtonLabelWidth(button);
             if (button == exact)
                 width += 4;
@@ -990,7 +1069,16 @@ public partial class MailForm : Form, IMessageFilter
         using var fill = new SolidBrush(background);
         using var border = new Pen(appearance.BorderColor);
         e.Graphics.FillRectangle(fill, bounds);
-        e.Graphics.DrawRectangle(border, 0, 0, bounds.Width - 1, bounds.Height - 1);
+        if (button == findSentBySubject || button == popOutPreview || button == toggleMessageList)
+        {
+            // Each shared edge is drawn only by the button on its right.
+            e.Graphics.DrawLine(border, 0, 0, bounds.Width - 1, 0);
+            e.Graphics.DrawLine(border, 0, 0, 0, bounds.Height - 1);
+            if (button == toggleMessageList)
+                e.Graphics.DrawLine(border, bounds.Width - 1, 0, bounds.Width - 1, bounds.Height - 1);
+        }
+        else
+            e.Graphics.DrawRectangle(border, 0, 0, bounds.Width - 1, bounds.Height - 1);
 
         var textBounds = Rectangle.Inflate(bounds, -6, -2);
         var alignment = button.TextAlign == ContentAlignment.MiddleLeft
@@ -1012,7 +1100,22 @@ public partial class MailForm : Form, IMessageFilter
                 textBounds.Width = Math.Max(0, textBounds.Width - iconWidth);
             }
         }
-        if (button.Text.Length > 0)
+        if (button == toggleMessageList)
+        {
+            float halfWidth = LogicalToDeviceUnits(6);
+            float halfHeight = LogicalToDeviceUnits(4);
+            float centerX = bounds.Width / 2f;
+            float centerY = bounds.Height / 2f;
+            bool pointsDown = mailPane.Panel1Collapsed;
+            using var triangle = new SolidBrush(ink);
+            var state = e.Graphics.Save();
+            e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            e.Graphics.FillPolygon(triangle, pointsDown
+                ? [new PointF(centerX - halfWidth, centerY - halfHeight), new PointF(centerX + halfWidth, centerY - halfHeight), new PointF(centerX, centerY + halfHeight)]
+                : [new PointF(centerX - halfWidth, centerY + halfHeight), new PointF(centerX + halfWidth, centerY + halfHeight), new PointF(centerX, centerY - halfHeight)]);
+            e.Graphics.Restore(state);
+        }
+        else if (button.Text.Length > 0)
             TextRenderer.DrawText(e.Graphics, button.Text, button.Font, textBounds, ink, textFlags);
 
         if (showButtonFocus && button.Focused && bounds.Width > 8 && bounds.Height > 8)
@@ -1112,8 +1215,19 @@ public partial class MailForm : Form, IMessageFilter
             _ = PickEmlAsync();
             return true;
         }
-        if (keyData == (Keys.Control | Keys.F) && FocusFolderSearch())
-            return true;
+        if (keyData == (Keys.Control | Keys.F))
+        {
+            if (preview.ContainsFocus)
+            {
+                if (htmlPreview is { Visible: true } html)
+                    _ = html.ShowFindAsync();
+                else
+                    previewBody.ShowFind();
+                return true;
+            }
+            if (FocusFolderSearch())
+                return true;
+        }
         if (keyData == Keys.Escape && search.Focused && search.TextLength > 0)
         {
             search.Clear();
@@ -1307,11 +1421,15 @@ public partial class MailForm : Form, IMessageFilter
             else
                 RenderFolder(folderMail
                     .Where(IsVisibleDuringMove).Select(mail => ApplyFlagOverrides(mail)).ToArray(), selected,
-                    preserveScrollAnchor: (!debounce && !clearingSearch) || receivedBatch || seededSearch);
+                    preserveScrollAnchor: (!debounce && !clearingSearch) || receivedBatch || seededSearch,
+                    preserveSelection: seededSearch);
             loadedUnfilteredFolder = string.IsNullOrWhiteSpace(query) ? entry : null;
             var displayed = SelectedMessage;
-            bool keepPreview = current?.Id == displayed?.Id && (reminderSelected || !seededSearch && !wasCached &&
-                (receivedBatch || backgroundRefresh || prioritizeCurrentFolder));
+            bool keepPreview = current?.Id == displayed?.Id && (reminderSelected ||
+                seededSearch && current is not null && (previewContent is not null || previewLoad is not null) ||
+                !seededSearch && !wasCached && (receivedBatch || backgroundRefresh || prioritizeCurrentFolder));
+            if (keepPreview && displayed is not null)
+                RefreshPreviewDetails(displayed, entry, mailbox);
             var preview = keepPreview ? Task.CompletedTask : ShowPreview();
             if (connectionKey is not null && !IsPendingMoveSource())
             {
@@ -1700,7 +1818,8 @@ public partial class MailForm : Form, IMessageFilter
             _ => descending ? rows.OrderByDescending(row => summary(row).Date) : rows.OrderBy(row => summary(row).Date)
         };
 
-    private void RenderFolder(IReadOnlyList<MailSummary> folderMail, MailSummary? selected, bool preserveScrollAnchor = true)
+    private void RenderFolder(IReadOnlyList<MailSummary> folderMail, MailSummary? selected,
+        bool preserveScrollAnchor = true, bool preserveSelection = false)
     {
         var currentId = (messages.CurrentCell?.OwningRow?.Tag as MailSummary)?.Id;
         int currentColumn = messages.CurrentCell?.ColumnIndex ?? 3;
@@ -1739,16 +1858,34 @@ public partial class MailForm : Form, IMessageFilter
             // Replacing an unchanged folder creates thousands of new native providers.
             if (!existingRows.SequenceEqual(rows))
             {
-                messages.Rows.Clear();
-                if (rows.Count > 0)
-                    messages.Rows.AddRange(rows.ToArray());
+                if (preserveSelection)
+                {
+                    // Reconcile server search results in place so the selected row stays attached.
+                    var retained = rows.ToHashSet();
+                    foreach (var row in existingRows.Where(row => !retained.Contains(row)))
+                        messages.Rows.Remove(row);
+                    foreach (var row in rows.Where(row => row.DataGridView != messages))
+                        messages.Rows.Add(row);
+                    var positions = rows.Select((row, index) => (row, index))
+                        .ToDictionary(item => item.row, item => item.index);
+                    if (positions.Count > 0)
+                        messages.Sort(new PublishedRowOrder(positions));
+                }
+                else
+                {
+                    messages.Rows.Clear();
+                    if (rows.Count > 0)
+                        messages.Rows.AddRange(rows.ToArray());
+                }
             }
 
             messages.Columns[sortColumn].HeaderCell.SortGlyphDirection =
                 descending ? SortOrder.Descending : SortOrder.Ascending;
             var currentRow = selectedRows.FirstOrDefault(row => ((MailSummary)row.Tag!).Id == currentId)
                 ?? selectedRows.FirstOrDefault();
-            messages.CurrentCell = currentRow?.Cells[currentColumn];
+            var currentCell = currentRow?.Cells[currentColumn];
+            if (!ReferenceEquals(messages.CurrentCell, currentCell))
+                messages.CurrentCell = currentCell;
             if (firstRow >= 0)
                 // Stay at the top for incoming mail; otherwise keep the visible message anchored.
                 TryScrollMessagesTo(firstRow == 0 ? 0 :
@@ -2011,9 +2148,6 @@ public partial class MailForm : Form, IMessageFilter
         e.Handled = true;
     }
 
-    private static bool IsQuoted(string query) =>
-        query.Length >= 2 && query[0] == '"' && query[^1] == '"';
-
     private IEnumerable<T> Sort<T, TKey>(IEnumerable<T> mail, Func<T, TKey> key, Func<T, MailSummary> summary)
     {
         var ordered = descending ? mail.OrderByDescending(key) : mail.OrderBy(key);
@@ -2156,6 +2290,20 @@ public partial class MailForm : Form, IMessageFilter
         }
     }
 
+    private void RefreshPreviewDetails(MailSummary mail, FolderEntry entry, IMailbox? mailbox)
+    {
+        editDraft.Visible = entry.Folder == "Drafts" && !showingCachedFolder;
+        moveMail.Enabled = deleteMail.Enabled = mailbox is not null;
+        if (previewSubject.Text != mail.Subject)
+            previewSubject.Text = mail.Subject;
+        string details = MessagePreviewDetails(mail);
+        if (previewDetails.Text != details)
+            previewDetails.Text = details;
+        if (mail.Attachments && previewAttachmentPicker.Items.Count == 0 &&
+            previewAttachmentLoad is null && mailbox is not null)
+            _ = LoadPreviewAttachmentsAsync(mailbox, mail.Id, previewRequest);
+    }
+
     private static string MessagePreviewDetails(MailSummary mail)
     {
         var details = new List<string>();
@@ -2211,13 +2359,10 @@ public partial class MailForm : Form, IMessageFilter
             {
                 Dock = DockStyle.Fill, Visible = false, AccessibleName = "HTML email body"
             };
+            htmlPreview.PreviewPointerPressed += (_, _) => CloseMoveMenu();
+            htmlPreview.ApplyScrollbarTheme(darkTitleBar);
             htmlPreview.KeyDown += (_, e) =>
             {
-                if (e.KeyData == (Keys.Control | Keys.F) && FocusFolderSearch())
-                {
-                    e.SuppressKeyPress = true;
-                    return;
-                }
                 if (e.KeyData != Keys.Delete)
                     return;
                 e.SuppressKeyPress = true;

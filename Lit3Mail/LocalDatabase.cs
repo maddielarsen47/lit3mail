@@ -690,18 +690,17 @@ internal sealed class LocalDatabase(string path) : IDisposable
     public IReadOnlyList<MailSummary> SearchFolderCache(Guid account, string folder, string connectionKey,
         string query, CancellationToken token)
     {
-        var terms = System.Text.RegularExpressions.Regex.Matches(query, "\"([^\"]*)\"|[^\\s\"]+")
-            .Select(match => match.Groups[1].Success ? match.Groups[1].Value : match.Value)
-            .Where(term => !string.IsNullOrWhiteSpace(term)).ToArray();
+        var parsed = MailSearch.Parse(query);
+        if (!parsed.Valid)
+            return [];
         var matches = new List<MailSummary>();
         var remaining = new Dictionary<Guid, (MailSummary Mail, string[] Terms)>();
         foreach (var mail in LoadFolderCache(account, folder, connectionKey))
         {
             token.ThrowIfCancellationRequested();
-            string[] missing = terms.Where(term => !Contains(mail.Subject, term) &&
-                !Contains(mail.CorrespondentName, term) && !Contains(mail.CorrespondentAddresses, term) &&
-                !Contains(mail.FromAddress, term) && !Contains(mail.ToAddresses, term) &&
-                !Contains(mail.CcAddresses, term) && !Contains(mail.ReplyToAddress, term)).ToArray();
+            if (!parsed.MatchesHeaders(mail))
+                continue;
+            string[] missing = parsed.MissingBodyTerms(mail);
             if (missing.Length == 0)
                 matches.Add(mail);
             else
@@ -728,13 +727,12 @@ internal sealed class LocalDatabase(string path) : IDisposable
             if (Guid.TryParse(reader.GetString(0), out var id) && remaining.TryGetValue(id, out var candidate))
             {
                 string body = reader.GetString(1);
-                if (candidate.Terms.All(term => Contains(body, term)))
+                if (MailSearch.BodyMatches(body, candidate.Terms))
                     matches.Add(candidate.Mail);
             }
         }
         return matches;
 
-        static bool Contains(string value, string term) => value.Contains(term, StringComparison.OrdinalIgnoreCase);
     }
 
     public void SaveKnownAddresses(Guid account, string connectionKey, IEnumerable<string> addressLists)

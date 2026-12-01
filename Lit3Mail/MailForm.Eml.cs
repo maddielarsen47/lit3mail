@@ -16,6 +16,9 @@ public partial class MailForm
         if (rebuildingRows)
             return;
         int selectedCount = messages.SelectedRows.Count;
+        findSentBySubject.Visible = SelectedFolder?.Folder == "Inbox";
+        findSentBySubject.Enabled = openedEml is null && SelectedMessage is { } message &&
+            !string.IsNullOrWhiteSpace(message.Subject);
         popOutPreview.Enabled = openedEml is not null || selectionMade && selectedCount == 1;
         bool filePreview = openedEml is not null && selectedCount == 0;
         messageSelectionCount.Text = filePreview ? openedEmlPath : $"{selectedCount:N0} selected";

@@ -44,7 +44,12 @@ Lit3Mail. Use that App Password in both password fields. New accounts default to
 - When Windows allows banners, new mail notifications stay visible until you
   dismiss them or return to Lit3Mail. Turn them off per account under
   **Desktop notifications** in Settings.
-- **Search** filters the current folder in view only.
+- **Search** filters the current folder in view only. Click **?** beside the search
+  field for examples. Combine `from:`, `to:`, `subject:`, `after:YYYY-MM-DD`,
+  `before:YYYY-MM-DD`, or `date:YYYY-MM-DD..YYYY-MM-DD` with spaces. All filters
+  must match for a search result to appear. `after:` includes its date; `before:` excludes its date; `date:`
+  ranges include both endpoints. Quotes match exact phrases, for example
+  `subject:"Project update"`. Local and server results use the same filters.
 - Gmail labels exposed over IMAP appear after the standard folders, marked
   with an asterisk. Lit3Mail skips **All Mail**, **Important**, and **Starred**.
   To make another label available, enable **Show in IMAP** for it
@@ -74,6 +79,15 @@ Lit3Mail. Use that App Password in both password fields. New accounts default to
 - The app's local database location is configurable in **Settings**. Default: 
   `%LOCALAPPDATA%\Lit3Mail\lit3mail.db`
   
+### Automatic saving and closing drafts
+
+While composing, changes are saved on this computer every 30 seconds. Closing
+New Mail asks whether to **Save Draft**, **Discard**, or **Keep Editing**, even
+when an automatic local copy already exists. **Save Draft** saves to the server
+and removes the local copy after success. **Discard** removes the local draft;
+an existing server draft is left unchanged. If a server save fails, the local
+copy is retained and the editor stays open.
+
 ### Offline drafts
 
 If the mail server is unavailable, **Save Draft** saves the message and its
