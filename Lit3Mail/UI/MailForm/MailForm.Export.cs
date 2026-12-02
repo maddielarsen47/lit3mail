@@ -59,10 +59,34 @@ public partial class MailForm
         if (selectionOnly && (!selectionMade || ids?.Count == 0))
             return;
 
+        if (ids is null)
+        {
+            try { ids = (await mailbox.GetExportMessageIdsAsync(folder, mailboxLifetime.Token)).ToHashSet(); }
+            catch (OperationCanceledException) when (mailboxLifetime.IsCancellationRequested) { return; }
+            catch (Exception error)
+            {
+                if (!IsDisposed) ShowBatchStatus(MailOperationError(error, "Could not prepare the export."));
+                return;
+            }
+        }
+        if (IsDisposed || mailboxLifetime.IsCancellationRequested || exportCancellation is not null)
+            return;
+        if (ids.Count == 0)
+        {
+            ShowBatchStatus("There are no messages to export.");
+            return;
+        }
+        bool single = ids.Count == 1;
+        var singleMessage = single ? messages.Rows.Cast<DataGridViewRow>()
+            .Select(row => (MailSummary)row.Tag!).FirstOrDefault(mail => ids.Contains(mail.Id)) : null;
+
         using var picker = new SaveFileDialog
         {
-            Filter = "ZIP archive (*.zip)|*.zip", DefaultExt = "zip", AddExtension = true,
-            FileName = $"{ExportFileNames.SafeStem(entry.Account.Counts.GetValueOrDefault(folder)?.LabelName ?? folder, "Mail")}.zip", RestoreDirectory = true
+            Filter = single ? "Email message (*.eml)|*.eml" : "ZIP archive (*.zip)|*.zip",
+            DefaultExt = single ? "eml" : "zip", AddExtension = true,
+            FileName = single ? new ExportFileNames().Message(singleMessage?.Date, singleMessage?.Subject)
+                : $"{ExportFileNames.SafeStem(entry.Account.Counts.GetValueOrDefault(folder)?.LabelName ?? folder, "Mail")}.zip",
+            RestoreDirectory = true
         };
         if (picker.ShowDialog(ComposeDialogOwner) != DialogResult.OK)
             return;
@@ -85,9 +109,8 @@ public partial class MailForm
             {
                 await using (var output = new FileStream(partial, FileMode.CreateNew, FileAccess.Write,
                     FileShare.None, 81920, FileOptions.Asynchronous))
-                using (var archive = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true))
                 {
-                    await mailbox.ExportAsync(folder, ids, archive, progress, cancellation.Token);
+                    await WriteMailExportAsync(mailbox, folder, ids, output, progress, cancellation.Token);
                 }
 
                 cancellation.Token.ThrowIfCancellationRequested();
@@ -104,7 +127,7 @@ public partial class MailForm
         catch (Exception error)
         {
             if (!IsDisposed)
-                ShowBatchStatus($"{MailOperationError(error, "Export failed.")} The destination archive was left unchanged.");
+                ShowBatchStatus($"{MailOperationError(error, "Export failed.")} The destination file was left unchanged.");
         }
         finally
         {
@@ -112,6 +135,18 @@ public partial class MailForm
             try { File.Delete(partial); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException) { }
             completion.TrySetResult();
+        }
+    }
+
+    internal static async Task WriteMailExportAsync(IMailbox mailbox, string folder, IReadOnlySet<Guid> ids,
+        Stream output, IProgress<(int Done, int Total)> progress, CancellationToken token)
+    {
+        if (ids.Count == 1)
+            await mailbox.ExportMessageAsync(folder, ids.Single(), output, token);
+        else
+        {
+            using var archive = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true);
+            await mailbox.ExportAsync(folder, ids, archive, progress, token);
         }
     }
 }

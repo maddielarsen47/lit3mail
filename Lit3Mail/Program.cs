@@ -34,7 +34,29 @@ namespace Lit3Mail
                 return;
             }
             args = args.Where(argument => argument != desktopRestartArgument).ToArray();
+            if (args.Contains(InstalledAppsRegistration.UnregisterArgument, StringComparer.Ordinal))
+            {
+                if (ThemedPopup.Show("Remove Lit3Mail from Windows Installed apps?\n\nThe portable app files, saved mail and settings will be kept. You can delete the portable app folder separately.",
+                    "Lit3Mail", MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes)
+                {
+                    try { InstalledAppsRegistration.Unregister(); }
+                    catch (Exception error) when (error is UnauthorizedAccessException or System.Security.SecurityException or IOException)
+                    {
+                        ThemedPopup.Show($"Could not unregister Lit3Mail. {error.Message}", "Lit3Mail",
+                            MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    }
+                }
+                return;
+            }
+            try { InstalledAppsRegistration.RefreshIfRegistered(); }
+            catch (Exception error) when (error is UnauthorizedAccessException or System.Security.SecurityException or IOException)
+            {
+                System.Diagnostics.Debug.WriteLine($"Could not update Installed apps registration. {error.Message}");
+            }
             MailForm form;
+            string? mailto = args.FirstOrDefault(argument => argument.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase));
+            if (mailto is not null && MailtoActivation.TryForwardAsync(mailto).GetAwaiter().GetResult())
+                return;
             try
             {
                 LocalDataReset.ApplyPending();
@@ -51,9 +73,14 @@ namespace Lit3Mail
 
             // Updater control arguments are not paths to email messages. Accept the
             // legacy flag too, since an older installation can launch this version.
-            string? emlPath = args.FirstOrDefault(argument => !ReleaseUpdate.IsAdministratorUpdateArgument(argument));
+            string? emlPath = args.FirstOrDefault(argument => !ReleaseUpdate.IsAdministratorUpdateArgument(argument) &&
+                !argument.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase));
             if (emlPath is not null)
                 form.Shown += async (_, _) => await form.OpenEmlAsync(emlPath);
+            if (mailto is not null)
+                form.Shown += (_, _) => form.OpenMailto(mailto);
+            _ = form.Handle;
+            using var mailtoActivation = MailtoActivation.Start(link => form.PostIfHandleAvailable(() => form.OpenMailto(link)));
             Application.Run(form);
         }
     }

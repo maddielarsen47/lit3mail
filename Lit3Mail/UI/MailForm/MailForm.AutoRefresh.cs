@@ -6,8 +6,16 @@ public partial class MailForm
 {
     private const string CheckingForMailStatus = "Checking for mail...";
     private bool refreshingAutomatically;
+    private bool refreshingManually;
     private bool recoveringFromSleep;
     private CancellationTokenSource? wakeRefresh;
+    private readonly AccountCheckLimiter accountChecks = new(3);
+
+    private async Task<T> RunAccountCheckAsync<T>(Func<Task<T>> action, CancellationToken token)
+        => await accountChecks.RunAsync(action, token);
+
+    private async Task RunAccountCheckAsync(Func<Task> action, CancellationToken token)
+        => await accountChecks.RunAsync(action, token);
 
     private void InitializeAutoRefresh()
     {
@@ -92,16 +100,22 @@ public partial class MailForm
         }
     }
 
+    // Startup and the button share the same staged, deadline-bounded refresh.
+    private Task RefreshStartupMailAsync() => RefreshMailAsync(fullRefresh: true, manual: true);
+
     private async Task RefreshMailAsync(bool fullRefresh, bool manual = false, bool resuming = false)
     {
-        if (backgroundShutdown || (!manual && (recoveringFromSleep && !resuming || refreshingAutomatically || updatingMessageFolders || exportCancellation is not null)) ||
+        if (backgroundShutdown || refreshingManually || (!manual && (recoveringFromSleep && !resuming || refreshingAutomatically || updatingMessageFolders || exportCancellation is not null)) ||
             choosingComposeFiles || IsDisposed || Disposing ||
             !accounts.Any(account => account.Mailbox is not null))
             return;
 
         if (!manual)
             refreshingAutomatically = true;
-        var activity = fullRefresh && !manual ? BeginBatchActivity(CheckingForMailStatus) : null;
+        else
+            refreshingManually = true;
+        var activity = fullRefresh || manual
+            ? BeginBatchActivity(manual ? "Checking inboxes..." : CheckingForMailStatus) : null;
         var token = mailboxLifetime.Token;
         try
         {
@@ -112,15 +126,44 @@ public partial class MailForm
                 ? current.Account : null;
             bool reloadCurrent = refreshList && (manual || string.IsNullOrWhiteSpace(search.Text)) &&
                 (fullRefresh || activeInbox is not null);
+            var inboxChecks = manual
+                ? Task.WhenAll(accounts.ToArray().Select(account => RefreshInboxCountAsync(account, token)))
+                : Task.CompletedTask;
+            bool loadingOlderSummaries = false;
+            Task? remainingStage = null;
+            async Task StartRemainingStageAsync()
+            {
+                await inboxChecks;
+                var remainingActivity = activity;
+                activity = null;
+                await RefreshRemainingFoldersAsync(remainingActivity, token);
+            }
             if (reloadCurrent)
-                await ShowFolder(SelectedMessage, refreshCounts: fullRefresh, showRefreshStatus: manual,
-                    backgroundRefresh: !manual, prioritizeCurrentFolder: true);
+                await ShowFolder(SelectedMessage, refreshCounts: fullRefresh && !manual,
+                    backgroundRefresh: !manual, prioritizeCurrentFolder: true,
+                    skipFolderCounts: manual, refreshTimeout: manual ? TimeSpan.FromSeconds(30) : null,
+                    summaryLoadingChanged: manual ? loading => UpdateBatchActivity(activity,
+                        loadingOlderSummaries ? null : loading ? SummaryLoadingStatus(0) : "Checking inboxes...") : null,
+                    summaryProgress: manual ? count =>
+                    {
+                        loadingOlderSummaries = count >= 300;
+                        UpdateBatchActivity(activity, SummaryLoadingStatus(count));
+                        if (loadingOlderSummaries && remainingStage is null)
+                            remainingStage = StartRemainingStageAsync();
+                    } : null);
 
             if (token.IsCancellationRequested || IsDisposed)
                 return;
             if (unfocusedSince is null)
                 _ = CheckMailIndicatorsAsync();
             QueueInboxRefresh(activeInbox);
+
+            if (manual)
+            {
+                // Summary downloads beyond the first 300 do not delay completion of mail checks.
+                remainingStage ??= StartRemainingStageAsync();
+                return;
+            }
 
             if (!fullRefresh)
             {
@@ -129,24 +172,58 @@ public partial class MailForm
                 return;
             }
 
-            foreach (var account in accounts.ToArray())
-            {
-                if (token.IsCancellationRequested)
-                    return;
-                if (!reloadCurrent || account != current?.Account)
-                    await RefreshFolderCounts(account, account.Mailbox, true, token);
-            }
+            await Task.WhenAll(accounts.ToArray()
+                .Where(account => !reloadCurrent || account != current?.Account)
+                .Select(account => RefreshFolderCounts(account, account.Mailbox, true, token)));
         }
         finally
         {
             if (!manual)
                 refreshingAutomatically = false;
+            else
+                refreshingManually = false;
             if (activity is not null)
                 EndBatchActivity(activity);
         }
     }
 
+    internal static string? SummaryLoadingStatus(int loaded) => loaded < 300
+        ? "Loading message summaries..." : null;
+
+    private async Task RefreshRemainingFoldersAsync(object? activity, CancellationToken token)
+    {
+        try
+        {
+            UpdateBatchActivity(activity, "Inboxes refreshed. Checking remaining folders...");
+            await Task.WhenAll(accounts.ToArray().Select(account =>
+                RefreshFolderCounts(account, account.Mailbox, true, token)));
+            if (!token.IsCancellationRequested && !IsDisposed && !Disposing &&
+                activity is not null && ReferenceEquals(batchActivity, activity) &&
+                !accounts.Any(account => account.Mailbox is not null && account.ConnectionFailed))
+                ShowBatchStatus("Mail updated.");
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            System.Diagnostics.Debug.WriteLine($"Remaining folder checks failed ({error.GetType().Name}).");
+        }
+        finally { EndBatchActivity(activity); }
+    }
+
     private async Task RefreshInboxCountAsync(MailAccount account, CancellationToken token)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(8));
+        try { await RunAccountCheckAsync(() => RefreshInboxCountCoreAsync(account, deadline.Token), deadline.Token); }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested) { }
+        if (deadline.IsCancellationRequested && !token.IsCancellationRequested && !IsDisposed)
+        {
+            account.ConnectionFailed = true;
+            UpdateOfflineIndicator();
+        }
+    }
+
+    private async Task RefreshInboxCountCoreAsync(MailAccount account, CancellationToken token)
     {
         if (account.Mailbox is not ServerMailbox mailbox)
             return;

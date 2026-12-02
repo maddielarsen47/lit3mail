@@ -37,7 +37,6 @@ public partial class MailForm
 
     public async Task OpenEmlAsync(string path)
     {
-        int version = ++emlOpenVersion;
         try
         {
             path = Path.GetFullPath(path);
@@ -55,45 +54,15 @@ public partial class MailForm
                     message.From.ToString(), message.To.ToString(), message.Cc.ToString(), message.ReplyTo.ToString());
                 return (Summary: summary, Content: content);
             }, token);
-            if (IsDisposed || token.IsCancellationRequested || version != emlOpenVersion)
+            if (IsDisposed || token.IsCancellationRequested)
                 return;
 
-            folderLoad?.Cancel();
-            previewLoad?.Cancel();
-            ++previewRequest;
-            ResetPreviewAttachments();
-            htmlPreview?.ClearDisplay();
-            previewContent = null;
-            previewRemoteContentFailed = false;
-            imagePermission = null;
-            rebuildingRows = true;
-            try
-            {
-                messages.CurrentCell = null;
-                messages.ClearSelection();
-                selectionMade = false;
-                selectedMessageId = null;
-            }
-            finally { rebuildingRows = false; }
-            openedEml = loaded.Summary;
-            openedEmlPath = path;
-            UpdateMessageSelectionCount();
-            settingsPage.Hide();
-            mailLayout.Show();
-            previewSubject.Text = openedEml.Subject;
-            previewDetails.Text = $"From: {openedEml.FromAddress}  ·  To: {openedEml.ToAddresses}" +
-                (openedEml.CcAddresses.Length > 0 ? $"  ·  Cc: {openedEml.CcAddresses}" : "") +
-                $"  ·  {openedEml.Date.ToString(DateFormat)}  ·  {Path.GetFileName(path)}" +
-                (openedEml.Attachments ? "  ·  Has attachments" : "");
-            editDraft.Hide();
-            moveMail.Enabled = deleteMail.Enabled = false;
-            preview.Show();
-            DisplayMessageBody(openedEml, loaded.Content);
+            PopOutPreview(loaded.Summary, loaded.Content);
         }
         catch (OperationCanceledException) when (mailboxLifetime.IsCancellationRequested) { }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or FormatException or ArgumentException)
         {
-            if (!IsDisposed && version == emlOpenVersion)
+            if (!IsDisposed)
                 ThemedPopup.Show(this, $"Could not open the email file. {error.Message}", Text,
                     MessageBoxButtons.OK, MessageBoxIcon.Error);
         }

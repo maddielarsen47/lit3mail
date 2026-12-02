@@ -49,6 +49,20 @@ public partial class MailForm
         return batchActivity;
     }
 
+    private void UpdateBatchActivity(object? activity, string? message)
+    {
+        if (activity is not null && ReferenceEquals(batchActivity, activity) && !IsDisposed && !Disposing)
+        {
+            if (message is null)
+                batchBar.Hide();
+            else
+            {
+                batchStatus.Text = message;
+                batchBar.Show();
+            }
+        }
+    }
+
     private void EndBatchActivity(object? activity)
     {
         if (activity is null || !ReferenceEquals(batchActivity, activity))

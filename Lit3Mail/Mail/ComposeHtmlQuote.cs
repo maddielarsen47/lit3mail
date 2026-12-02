@@ -15,6 +15,7 @@ internal sealed record ComposeHtmlQuote(string Body, string Html, InlineMailImag
     private const string QuoteStart = "<div class=\"" + QuoteClass + "\">";
     private const string DocumentEnd = "</div></body></html>";
     private const string DraftMarker = "<!--lit3mail-quote:";
+    private const string HeaderParagraph = "<p style=\"font-family:'Segoe UI',sans-serif;font-size:10pt !important;\">";
     internal const string OriginalHeader = "--- Original Message ---";
     private static readonly HashSet<string> LayoutTags = new(StringComparer.Ordinal)
     {
@@ -144,12 +145,12 @@ internal sealed record ComposeHtmlQuote(string Body, string Html, InlineMailImag
 
         string label = WebUtility.HtmlEncode(header.TrimEnd()).Replace("\r", "").Replace("\n", "<br>");
         return new(header + original.Body,
-            header.Length == 0 ? html.ToString() : $"<div><p>{label}</p>{ContentStart}{html}</div></div>", images.ToArray());
+            header.Length == 0 ? html.ToString() : $"<div>{HeaderParagraph}{label}</p>{ContentStart}{html}</div></div>", images.ToArray());
     }
 
     public MailContent WithReply(MailContent reply, bool forDraft = false)
     {
-        string quoteHtml = Regex.Replace(Html, @"\A<div><p>--- Original Message ---<br>.*?</p>", match =>
+        string quoteHtml = Regex.Replace(FormatOriginalHeader(Html), @"\A<div><p\b[^>]*>--- Original Message ---<br>.*?</p>", match =>
             Regex.Replace(match.Value, "<br>BCC: [^<]*", "", RegexOptions.IgnoreCase),
             RegexOptions.Singleline);
         if (!forDraft)
@@ -199,7 +200,10 @@ internal sealed record ComposeHtmlQuote(string Body, string Html, InlineMailImag
         return Create("", draft with { Body = body[(bodySplit + 2)..], Html = quoteHtml }, includeImages: true);
     }
 
-    public string HtmlForPreview() => QuoteStart + ScopeStyles(Html) + "</div>";
+    private static string FormatOriginalHeader(string html) => Regex.Replace(html,
+        @"\A<div><p\b[^>]*>(?=--- Original Message ---)", _ => "<div>" + HeaderParagraph);
+
+    public string HtmlForPreview() => QuoteStart + ScopeStyles(FormatOriginalHeader(Html)) + "</div>";
 
     private static string InlineQuoteStyles(string html)
     {

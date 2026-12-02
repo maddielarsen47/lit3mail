@@ -9,10 +9,10 @@ public partial class MailForm
     private Task backgroundShutdownCompletion = Task.CompletedTask;
     private bool stagingUpdate;
     private Task responseFlagCompletion = Task.CompletedTask;
-    private static readonly TimeSpan ShutdownTimeout = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan ShutdownCancellationGrace = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan ShutdownTimeout = TimeSpan.FromSeconds(120);
+    private static readonly TimeSpan ShutdownCancellationGrace = TimeSpan.FromSeconds(10);
 
-    private bool HasPendingShutdownWork => composeSession.OperationPending || sendingSessions.Count > 0 || updatingMessageFolders ||
+    private bool HasPendingShutdownWork => composeAutoSaveTask is { IsCompleted: false } || composeSession.OperationPending || sendingSessions.Count > 0 || updatingMessageFolders ||
         !messageFolderChange.IsCompleted || !exportCompletion.IsCompleted || flagUpdates.Count > 0 ||
         !responseFlagCompletion.IsCompleted || stagingUpdate;
 

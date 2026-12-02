@@ -2,7 +2,7 @@
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <Version>1.0.15</Version>
+    <Version>1.0.16</Version>
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     <WindowsPackageType>None</WindowsPackageType>
     <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
@@ -30,10 +30,8 @@
   <ItemGroup>
     <None Include="../README.md" Link="README.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <None Include="../LICENCE.md" Link="LICENCE.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <None Include="$(PkgMicrosoft_WindowsAppSDK_Base)/license.txt" Link="ThirdParty/WindowsAppSDK/LICENSE.txt"
-          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <None Include="$(PkgMicrosoft_WindowsAppSDK_Base)/NOTICE.txt" Link="ThirdParty/WindowsAppSDK/NOTICE.txt"
-          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="$(PkgMicrosoft_WindowsAppSDK_Base)/license.txt" Link="ThirdParty/WindowsAppSDK/LICENSE.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="$(PkgMicrosoft_WindowsAppSDK_Base)/NOTICE.txt" Link="ThirdParty/WindowsAppSDK/NOTICE.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
   <!-- The WebView2 package adds WPF references even in a WinForms project. -->

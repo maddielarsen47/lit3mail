@@ -20,6 +20,7 @@ public partial class MailForm
     private readonly Dictionary<MailAccount, MailNotificationCursor> notificationCursors = new();
     private readonly Dictionary<(MailAccount Account, string Folder), NotificationCheck> pendingMailReminders = new();
     private bool preparingMailReminders;
+    private readonly DateTimeOffset notificationsStartedAt = DateTimeOffset.UtcNow;
     private AppNotificationManager? notificationManager;
     private (FolderEntry Folder, Guid MessageId)? pendingReminderMessage;
 
@@ -97,7 +98,7 @@ public partial class MailForm
                     pendingMailReminders.Remove((check.Account, check.Folder));
                     continue;
                 }
-                if (backgroundShutdown || unfocusedSince is null || recoveringFromSleep || IsDisposed)
+                if (backgroundShutdown || recoveringFromSleep || IsDisposed)
                     break;
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(mailboxLifetime.Token);
                 timeout.CancelAfter(TimeSpan.FromSeconds(45));
@@ -128,7 +129,7 @@ public partial class MailForm
                             onlyIfUnchanged: true, expectedRevision: revision);
                         if (currentCheck.Preview is { } target)
                         {
-                            if (!store.LoadFolderCache(check.Account.Id, check.Folder, key).Any(mail => mail.Id == target.MessageId))
+                            if (!store.LoadFolderCache(check.Account.Id, check.Folder, key).Any(mail => mail.Id == target.MessageId && !mail.Read))
                                 return null; // A concurrent folder update won; retry against its new revision.
                             if (!store.GetCachedMessageBodies(check.Account.Id, check.Folder, key).Contains(target.MessageId))
                             {
@@ -143,7 +144,7 @@ public partial class MailForm
                     }, timeout.Token);
                     if (prepared is not null && !timeout.IsCancellationRequested && IsCurrent(check.Account, check.Cursor) &&
                         ReferenceEquals(pendingMailReminders.GetValueOrDefault((check.Account, check.Folder)), check) &&
-                        unfocusedSince is not null && !recoveringFromSleep)
+                        !recoveringFromSleep)
                     {
                         if (prepared.Check.Count > 0)
                         {
@@ -249,12 +250,16 @@ public partial class MailForm
                 .FirstOrDefault(row => row.Tag is MailSummary mail && mail.Id == id) : null;
             if (row?.Tag is MailSummary mail)
             {
-                if (!mail.Read)
-                    await SaveMessageFlagAsync(destination, mailbox, row, mail, readFlag: true, value: true);
+                if (!mail.Read && !await SaveMessageFlagAsync(destination, mailbox, row, mail, readFlag: true, value: true))
+                    return;
+                if (!IsDisposed && ReferenceEquals(account.Mailbox, mailbox) && row.Tag is MailSummary { Read: true })
+                    MarkNotifiedMessageRead(account, key, folder, id);
                 return;
             }
             CancelBackgroundCache(account);
             await mailbox.UpdateFlagsAsync(folder, id, true, null, token);
+            if (!IsDisposed && ReferenceEquals(account.Mailbox, mailbox))
+                MarkNotifiedMessageRead(account, key, folder, id);
             if (database is { } store)
             {
                 try { await Task.Run(() => store.UpdateCachedMessageFlag(account.Id, folder, key, id, true, true), token); }
@@ -317,14 +322,14 @@ public partial class MailForm
                 notificationCursors.Remove(account);
 
         var checks = new List<Task<NotificationCheck[]>>();
-        var notifyAfter = unfocusedSince;
+        var notifyAfter = notificationsStartedAt;
         foreach (var account in accounts)
         {
             if (!account.DesktopNotifications || account.Mailbox is not ServerMailbox mailbox)
                 continue;
             if (!notificationCursors.TryGetValue(account, out var cursor))
                 notificationCursors.Add(account, cursor = new(mailbox));
-            checks.Add(CheckAccountAsync(account, cursor, notifyAfter, mailboxLifetime.Token));
+            checks.Add(RunAccountCheckAsync(() => CheckAccountAsync(account, cursor, notifyAfter, mailboxLifetime.Token), mailboxLifetime.Token));
         }
 
         return (await Task.WhenAll(checks)).SelectMany(check => check).ToArray();
@@ -339,6 +344,9 @@ public partial class MailForm
         {
             try
             {
+                if (check.Preview is { } target &&
+                    notifiedUnread.IsRead(check.Account.Id, check.Account.ConnectionKey(), check.Folder, target.MessageId))
+                    continue;
                 string messages = check.Count == 1 ? "1 new email" : $"{check.Count:N0} new emails";
                 string title = check.Account.Counts.GetValueOrDefault(check.Folder)?.LabelName ?? check.Folder;
                 if (title.StartsWith(ServerMailbox.GmailLabelPrefix, StringComparison.Ordinal))
@@ -353,8 +361,10 @@ public partial class MailForm
                     if (excerpt.Length > 0)
                         text += "\n" + excerpt;
                 }
-                manager.Show(new AppNotification(CreateMailReminder(text, check.Account.Id, check.Preview?.MessageId, check.Folder)));
-                shown.Add(check);
+                var notification = new AppNotification(CreateMailReminder(text, check.Account.Id, check.Preview?.MessageId, check.Folder));
+                manager.Show(notification);
+                if (notification.Id != 0)
+                    shown.Add(check);
             }
             catch (Exception error) when (error is COMException or InvalidOperationException or UnauthorizedAccessException)
             {
@@ -393,8 +403,7 @@ public partial class MailForm
         try
         {
             var (positions, arrivals) = await cursor.Mailbox.CheckFolderArrivalsAsync(cursor.Positions, notifyAfter, timeout.Token);
-            if (!timeout.IsCancellationRequested && !IsDisposed && IsCurrent(account, cursor) &&
-                (notifyAfter is not null || unfocusedSince is null))
+            if (!timeout.IsCancellationRequested && !IsDisposed && IsCurrent(account, cursor))
             {
                 cursor.Positions = positions;
                 foreach (var arrival in arrivals)

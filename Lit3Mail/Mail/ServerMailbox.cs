@@ -15,7 +15,7 @@ namespace Lit3Mail;
 
 internal sealed record MailEndpoint(string Host, int Port, string User, string Password, bool StartTls);
 
-internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing) : IMailbox
+internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing) : IMailbox
 {
     internal const string GmailLabelPrefix = "gmail-label:";
     private const string ForwardedKeyword = "$Forwarded";
@@ -283,6 +283,29 @@ internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing
         }
     }
 
+    internal async Task<IReadOnlyDictionary<string, IReadOnlySet<Guid>>> FindUnreadNotifiedMessagesAsync(
+        IReadOnlyDictionary<string, IReadOnlySet<Guid>> tracked, CancellationToken token)
+    {
+        var result = new Dictionary<string, IReadOnlySet<Guid>>();
+        if (tracked.Count == 0)
+            return result;
+        using var client = new ImapClient();
+        await ConnectAsync(client, incoming, token);
+        foreach (var (name, ids) in tracked)
+        {
+            var folder = await ResolveFolderAsync(client, name, token);
+            if (folder is null)
+            {
+                result[name] = new HashSet<Guid>();
+                continue;
+            }
+            await folder.OpenAsync(FolderAccess.ReadOnly, token);
+            var unread = await folder.SearchAsync(SearchQuery.NotSeen.And(SearchQuery.NotDraft), token);
+            result[name] = unread.Select(uid => MessageIdFor(folder, uid)).Where(ids.Contains).ToHashSet();
+        }
+        return result;
+    }
+
     public async Task<bool> HasUnreadArrivalsAsync(DateTimeOffset since, CancellationToken token)
     {
         using var client = new ImapClient();
@@ -312,8 +335,11 @@ internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing
 
     public async Task<IReadOnlyList<MailSummary>> ListAsync(string folder, string query, CancellationToken token,
         Action<IReadOnlyList<MailSummary>>? publishBatch, int? limit = null, Guid? prioritizedMessage = null,
-        Task<IReadOnlyList<MailSummary>>? cachedSearchMatches = null)
+        Task<IReadOnlyList<MailSummary>>? cachedSearchMatches = null, Action<bool>? summaryLoadingChanged = null,
+        Action<int>? summaryProgress = null)
     {
+        if (MailSearch.Parse(query) is { Valid: true, IsEmpty: true })
+            return await ListIncrementallyAsync(folder, token, publishBatch, limit, summaryLoadingChanged, summaryProgress);
         using var client = new ImapClient();
         await ConnectAsync(client, incoming, token);
         var remote = await ResolveFolderAsync(client, folder, token);
@@ -1176,6 +1202,29 @@ internal sealed class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing
         if (pending.Count > 0)
             throw new InvalidOperationException("Refresh the folder and select the messages again.");
         return uids;
+    }
+
+    public async Task<IReadOnlySet<Guid>> GetExportMessageIdsAsync(string folder, CancellationToken token)
+    {
+        using var client = new ImapClient();
+        await ConnectAsync(client, incoming, token);
+        var source = await ResolveFolderAsync(client, folder, token)
+            ?? throw new InvalidOperationException("The folder is unavailable on the server.");
+        await source.OpenAsync(FolderAccess.ReadOnly, token);
+        var uids = await source.SearchAsync(SearchQuery.All, token);
+        return uids.Select(uid => RegisterMessage(source, uid)).ToHashSet();
+    }
+
+    public async Task ExportMessageAsync(string folder, Guid id, Stream output, CancellationToken token)
+    {
+        using var client = new ImapClient();
+        await ConnectAsync(client, incoming, token);
+        var source = await ResolveFolderAsync(client, folder, token)
+            ?? throw new InvalidOperationException("The folder is unavailable on the server.");
+        await source.OpenAsync(FolderAccess.ReadOnly, token);
+        var uids = await ResolveMessageUidsAsync(source, [id], token);
+        using var original = await source.GetStreamAsync(uids.Single(), token);
+        await original.CopyToAsync(output, token);
     }
 
     public async Task ExportAsync(string folder, IReadOnlySet<Guid>? ids, System.IO.Compression.ZipArchive archive,

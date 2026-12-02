@@ -34,6 +34,15 @@ Lit3Mail. Use that App Password in both password fields. New accounts default to
 `imap.gmail.com` on port 993 and `smtp.gmail.com` on port 465 with implicit TLS.
 
 ### Updates
+- Under **Settings** > **General**, use **Register in Installed apps** to list
+  Lit3Mail in Windows Installed apps for your user without administrator access.
+  The button switches to **Unregister from Installed apps**. Unregistering,
+  including through Windows' Uninstall action, keeps the portable app files and
+  saved data. Registered paths and version refresh when the app starts.
+  Registration also lists Lit3Mail under Windows **Settings > Apps > Default apps**,
+  where you can choose it for **MAILTO** links. Existing registrations gain this
+  support when the updated app starts. Email links open a draft with recipients,
+  subject and body; they do not send automatically.
 - For automatic updates, use the Check for Updates... button in **Settings** > General.
 - For manual updates, delete all files in the program folder, then extract the ZIP to replace.
 
@@ -41,9 +50,14 @@ Lit3Mail. Use that App Password in both password fields. New accounts default to
 
 - Lit3Mail refreshes inboxes once per minute, and performs full refresh 
   every 10 minutes, while open.
+  During an app session, folder refreshes reuse existing message summaries and
+  download full summaries only for missing messages. Flags and deletions are
+  reconciled using QRESYNC or CONDSTORE when supported, with a flags-only
+  fallback for other servers. Account checks run with a shared limit of three.
 - When Windows allows banners, new mail notifications stay visible until you
   dismiss them or return to Lit3Mail. Turn them off per account under
   **Desktop notifications** in Settings.
+  Notifications also appear while Lit3Mail is focused.
 - **Search** filters the current folder in view only. Click **?** beside the search
   field for examples. Combine `from:`, `to:`, `subject:`, `after:YYYY-MM-DD`,
   `before:YYYY-MM-DD`, or `date:YYYY-MM-DD..YYYY-MM-DD` with spaces. All filters
@@ -107,6 +121,25 @@ draft on the server.
 Up to 1,000 recent emails are cached per folder for quick access in the local data file.
 
 ## Technical details
+
+### Source layout
+
+```text
+Lit3Mail/
+  UI/
+    MailForm/       Main window and all of its partial classes
+    Controls/       Editors, previews, and control styling
+    Dialogs/        Confirmation dialogs, Find, and search help
+  Mail/             IMAP/SMTP, message models, search, and compose helpers
+  Storage/          SQLite, caches, local data reset, and credential storage
+  Notifications/    Reminder arguments, unread tracking, and taskbar badge
+  Updates/          Release updates and installation
+  Program.cs        Application entry point
+  Properties/       Assembly metadata
+```
+
+Namespaces remain `Lit3Mail`. The project file and icon stay at the project
+root; regression checks and documentation remain under `tests/` and `docs/`.
 
 ### Build
 

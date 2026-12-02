@@ -19,16 +19,16 @@ public partial class MailForm
         nextPreviewLocation = null;
     }
 
-    private void PopOutPreview(MailSummary? message = null)
+    private void PopOutPreview(MailSummary? message = null, MailContent? fileContent = null)
     {
         var mail = message ?? PreviewMessage;
         if (mail is null || backgroundShutdown)
             return;
 
         // Capture the message, account, content and permissions before selection changes.
-        var entry = SelectedFolder;
+        var entry = fileContent is null ? SelectedFolder : null;
         var mailbox = openedEml?.Id == mail.Id ? null : entry?.Account.Mailbox;
-        var content = PreviewMessage?.Id == mail.Id ? previewContent : null;
+        var content = fileContent ?? (PreviewMessage?.Id == mail.Id ? previewContent : null);
         string? connectionKey = database is not null && entry is not null && openedEml?.Id != mail.Id &&
             (mailbox is ServerMailbox || mailbox is null) ? entry.Account.ConnectionKey() : null;
         bool canLoad = mailbox is not null && !NetworkUnavailable() && (!showingCachedFolder ||
@@ -55,6 +55,12 @@ public partial class MailForm
         window.Location = location;
         nextPreviewLocation = new Point(location.X + step, location.Y + step);
         previewWindows.Add(window);
+        window.Activated += async (_, _) =>
+        {
+            OnMailWindowActivated();
+            await DismissMailRemindersAsync();
+        };
+        window.Deactivate += (_, _) => CheckMailWindowFocus();
         window.Disposed += (_, _) => previewWindows.Remove(window);
         window.ApplyTheme(this);
         window.Show(this);
@@ -294,7 +300,9 @@ public partial class MailForm
                 LayoutHeaders();
                 subject.Select(0, 0);
                 details.Select(0, 0);
-                body.Focus();
+                // Keep initial focus outside the browser. Hiding a focused plain-text
+                // body can otherwise tab backwards into the HTML's last (footer) link.
+                subject.Focus();
                 try
                 {
                     content = await load(loadToken);

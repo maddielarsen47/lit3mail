@@ -294,17 +294,6 @@ public partial class MailForm
             QueueFolderListRefresh(account, folder);
     }
 
-    private async Task RefreshOtherGmailFoldersAsync(MailAccount? selected)
-    {
-        foreach (var account in accounts.Where(account => account.Expanded && account != selected).ToArray())
-        {
-            if (IsDisposed)
-                return;
-            if (account.Mailbox is ServerMailbox { IsGmail: true } mailbox)
-                await RefreshFolderCounts(account, mailbox, false, mailboxLifetime.Token);
-        }
-    }
-
     private void SelectFolder(MailAccount account, string folder)
     {
         if (account.Expanded)
@@ -599,6 +588,46 @@ public partial class MailForm
             }
         };
         AddSettingsRow(fields, "App theme", theme);
+        var installedApps = new Button { AutoSize = true };
+        AddSettingsRow(fields, "Windows Installed apps", installedApps);
+        AddSettingsRow(fields, "", new Label
+        {
+            AutoSize = true,
+            Text = "Also makes Lit3Mail available for mailto links in Windows Default apps. Unregistering keeps files and saved mail."
+        });
+        void RefreshInstalledAppsButton()
+        {
+            try
+            {
+                installedApps.Text = InstalledAppsRegistration.IsRegistered
+                    ? "Unregister from Installed apps" : "Register in Installed apps";
+                installedApps.Enabled = true;
+            }
+            catch (Exception error) when (error is UnauthorizedAccessException or System.Security.SecurityException or IOException)
+            {
+                installedApps.Text = "Installed apps registration unavailable";
+                installedApps.Enabled = false;
+                Debug.WriteLine($"Could not read Installed apps registration. {error.Message}");
+            }
+        }
+        installedApps.Click += (_, _) =>
+        {
+            try
+            {
+                if (InstalledAppsRegistration.IsRegistered)
+                    InstalledAppsRegistration.Unregister();
+                else
+                    InstalledAppsRegistration.Register();
+            }
+            catch (Exception error) when (error is UnauthorizedAccessException or System.Security.SecurityException or IOException or InvalidOperationException)
+            {
+                ThemedPopup.Show(this, $"Could not change Installed apps registration. {error.Message}",
+                    Text, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+            RefreshInstalledAppsButton();
+        };
+        tab.CheckedChanged += (_, _) => { if (tab.Checked) RefreshInstalledAppsButton(); };
+        RefreshInstalledAppsButton();
 
         if (database is { } store)
         {
@@ -819,7 +848,7 @@ public partial class MailForm
         var email = AddText("Email Address", account.Email, value => account.Email = value);
         AddText("Reply-To Address", account.ReplyTo, value => account.ReplyTo = value);
         AddText("Organisation", account.Organisation, value => account.Organisation = value);
-        var signatureText = AddText("Signature Text/HTML", account.Signature, value => account.Signature = value, multiline: true);
+        var signatureText = AddText("Signature Text/HTML (replaced by file if linked)", account.Signature, value => account.Signature = value, multiline: true);
         var enableHtmlSignature = new CheckBox { Text = "Written in HTML code", AutoSize = true, Checked = account.EnableHtmlSignature };
         enableHtmlSignature.CheckedChanged += (_, _) => account.EnableHtmlSignature = enableHtmlSignature.Checked;
         AddRow("", enableHtmlSignature);

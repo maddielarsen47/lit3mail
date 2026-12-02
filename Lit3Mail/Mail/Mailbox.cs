@@ -101,6 +101,8 @@ internal sealed record DraftSaveResult(MailSummary? Summary, bool Replaced = fal
 
 internal interface IMailbox
 {
+    Task<IReadOnlySet<Guid>> GetExportMessageIdsAsync(string folder, CancellationToken token);
+    Task ExportMessageAsync(string folder, Guid id, Stream output, CancellationToken token);
     Task<IReadOnlyDictionary<string, FolderCount>> GetFolderCountsAsync(CancellationToken cancellationToken);
     Task<bool> HasUnreadArrivalsAsync(DateTimeOffset since, CancellationToken cancellationToken);
     Task<IReadOnlyList<MailSummary>> ListAsync(string folder, string query, CancellationToken cancellationToken);

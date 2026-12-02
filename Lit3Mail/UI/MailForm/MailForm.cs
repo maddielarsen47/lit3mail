@@ -706,9 +706,13 @@ public partial class MailForm : Form, IMessageFilter
             selectedMessageId = null;
             SetCachedFolder(false);
             messages.Rows.Clear();
+            bool startupRefresh = openingApp;
             await ShowPreview();
             newEmail.Enabled = true;
-            await ShowFolder(showRefreshStatus: openingApp);
+            if (startupRefresh)
+                await RefreshStartupMailAsync();
+            else
+                await ShowFolder();
         };
         folders.MouseClick += (_, e) =>
         {
@@ -741,7 +745,7 @@ public partial class MailForm : Form, IMessageFilter
             openingApp = false;
             if (SelectedFolder is null)
                 QueueBackgroundCache();
-            _ = RefreshOtherGmailFoldersAsync(SelectedFolder?.Account);
+            // The startup refresh also checks the other accounts and remaining folders.
         };
         var connectionTimer = new System.Windows.Forms.Timer(components!) { Interval = 2_000 };
         connectionTimer.Tick += (_, _) => UpdateOfflineIndicator();
@@ -1314,7 +1318,9 @@ public partial class MailForm : Form, IMessageFilter
 
     private async Task ShowFolder(MailSummary? selected = null, bool debounce = false,
         bool refreshCounts = false, bool showRefreshStatus = false, bool backgroundRefresh = false,
-        bool clearingSearch = false, bool prioritizeCurrentFolder = false)
+        bool clearingSearch = false, bool prioritizeCurrentFolder = false,
+        bool skipFolderCounts = false, TimeSpan? refreshTimeout = null, Action<bool>? summaryLoadingChanged = null,
+        Action<int>? summaryProgress = null)
     {
         if (backgroundShutdown || SelectedFolder is not { Folder: { } folder } entry || IsDisposed)
             return;
@@ -1323,7 +1329,8 @@ public partial class MailForm : Form, IMessageFilter
             ? reminder.MessageId : (Guid?)null;
         pendingReminderMessage = null;
         folderLoad?.Cancel();
-        using var load = CancellationTokenSource.CreateLinkedTokenSource(mailboxLifetime.Token);
+        using var progressDeadline = new ProgressDeadline(mailboxLifetime.Token, refreshTimeout);
+        var load = progressDeadline.Cancellation;
         folderLoad = load;
         PauseBackgroundCacheForFolderLoad();
         var token = load.Token;
@@ -1396,7 +1403,11 @@ public partial class MailForm : Form, IMessageFilter
             {
                 ServerMailbox server =>
                     await server.ListAsync(folder, query, token, PublishBatch, prioritizedMessage: reminderMessage,
-                        cachedSearchMatches: cachedSearch),
+                        cachedSearchMatches: cachedSearch, summaryLoadingChanged: loading =>
+                        {
+                            progressDeadline.ReportProgress();
+                            summaryLoadingChanged?.Invoke(loading);
+                        }, summaryProgress: summaryProgress),
                 null => [],
                 _ => await mailbox.ListAsync(folder, query, token)
             };
@@ -1441,9 +1452,15 @@ public partial class MailForm : Form, IMessageFilter
                 token.ThrowIfCancellationRequested();
                 QueueBackgroundCache(entry, cacheMail);
             }
-            await Task.WhenAll(preview, reminderPreview, RefreshFolderCounts(entry.Account, mailbox, refreshCounts, token));
+            await Task.WhenAll(preview, reminderPreview, skipFolderCounts ? Task.CompletedTask :
+                RefreshFolderCounts(entry.Account, mailbox, refreshCounts, token));
         }
-        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            if (refreshTimeout is not null && ReferenceEquals(folderLoad, load) &&
+                !mailboxLifetime.IsCancellationRequested && !IsDisposed)
+                ShowBatchStatus("The mail server stopped responding. Loaded messages are still available; try again to continue.");
+        }
         catch (Exception error)
         {
             if (!token.IsCancellationRequested && !IsDisposed)
@@ -1773,6 +1790,22 @@ public partial class MailForm : Form, IMessageFilter
     private async Task RefreshFolderCountsCoreAsync(MailAccount account, IMailbox mailbox, CancellationToken token)
     {
         await Task.Yield();
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(TimeSpan.FromSeconds(20));
+        try { await RunAccountCheckAsync(() => RefreshFolderCountsUnboundedAsync(account, mailbox, deadline.Token), deadline.Token); }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested) { }
+        finally { folderCountRefreshes.Remove((account, mailbox)); }
+        if (deadline.IsCancellationRequested && !token.IsCancellationRequested && !IsDisposed &&
+            ReferenceEquals(account.Mailbox, mailbox))
+        {
+            account.ConnectionFailed = true;
+            UpdateOfflineIndicator();
+        }
+    }
+
+    private async Task RefreshFolderCountsUnboundedAsync(MailAccount account, IMailbox mailbox, CancellationToken token)
+    {
+        await Task.Yield();
         try
         {
             var counts = await mailbox.GetFolderCountsAsync(token);
@@ -1798,10 +1831,6 @@ public partial class MailForm : Form, IMessageFilter
                 UpdateOfflineIndicator();
             }
             // Keep the last counts if STATUS fails. Folder contents remain usable.
-        }
-        finally
-        {
-            folderCountRefreshes.Remove((account, mailbox));
         }
     }
 
@@ -1981,7 +2010,7 @@ public partial class MailForm : Form, IMessageFilter
         }
     }
 
-    private async Task SaveMessageFlagAsync(FolderEntry entry, IMailbox mailbox, DataGridViewRow row,
+    private async Task<bool> SaveMessageFlagAsync(FolderEntry entry, IMailbox mailbox, DataGridViewRow row,
         MailSummary mail, bool readFlag, bool value)
     {
         var updated = readFlag ? mail with { Read = value } : mail with { Star = value };
@@ -1999,9 +2028,11 @@ public partial class MailForm : Form, IMessageFilter
         var token = mailboxLifetime.Token;
         var update = SaveFlagAsync(previous.Save);
         flagUpdates[key] = (update, value, baseline, mail.Folder);
+        bool saved = false;
         try
         {
             await update;
+            saved = true;
             if (readFlag && !IsDisposed && ReferenceEquals(entry.Account.Mailbox, mailbox) && IsLatestUpdate())
                 _ = RefreshFolderCounts(entry.Account, mailbox, true, token);
         }
@@ -2041,6 +2072,8 @@ public partial class MailForm : Form, IMessageFilter
             if (IsLatestUpdate())
                 flagUpdates.Remove(key);
         }
+
+        return saved;
 
         bool IsLatestUpdate() => flagUpdates.TryGetValue(key, out var latest) && latest.Save == update;
 

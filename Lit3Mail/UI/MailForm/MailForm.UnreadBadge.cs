@@ -5,9 +5,9 @@ public partial class MailForm
     private DateTimeOffset? unfocusedSince;
     private CancellationTokenSource? badgeCheck;
     private readonly HashSet<MailAccount> accountsWithNewUnread = [];
+    private readonly UnreadNotificationTracker notifiedUnread = new();
     private bool unreadBadgeVisible;
     private bool checkingMailIndicators;
-    private int mailFocusGeneration;
     private System.Windows.Forms.Timer mailIndicatorTimer = null!;
 
     private void InitializeUnreadBadge()
@@ -27,13 +27,11 @@ public partial class MailForm
 
     private void OnMailWindowActivated()
     {
-        if (unfocusedSince is not null)
-            mailFocusGeneration++;
         mailIndicatorTimer.Interval = 60_000;
         unfocusedSince = null;
         badgeCheck?.Cancel();
         accountsWithNewUnread.Clear();
-        pendingMailReminders.Clear();
+        notifiedUnread.Clear();
         SetUnreadBadge(false);
     }
 
@@ -43,14 +41,18 @@ public partial class MailForm
             return;
         this.PostIfHandleAvailable(() =>
         {
-            if (!choosingComposeFiles && ActiveForm != this && (composeWindow is null || ActiveForm != composeWindow))
+            if (choosingComposeFiles)
+                return;
+            if (IsAppWindowActive())
+                OnMailWindowActivated();
+            else
                 BeginUnfocused();
         });
     }
 
     private void BeginUnfocused()
     {
-        unfocusedSince ??= DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        unfocusedSince ??= DateTimeOffset.UtcNow;
         mailIndicatorTimer.Interval = 30_000;
         mailIndicatorTimer.Start();
     }
@@ -61,16 +63,15 @@ public partial class MailForm
             return;
 
         checkingMailIndicators = true;
-        int generation = mailFocusGeneration;
         try
         {
             var badge = CheckUnreadBadgeAsync();
             var reminders = CheckDesktopNotificationsAsync();
             await Task.WhenAll(badge, reminders);
-            if (IsDisposed || Disposing || generation != mailFocusGeneration)
+            if (IsDisposed || Disposing)
                 return;
 
-            if (unfocusedSince is not null)
+            if (!backgroundShutdown)
             {
                 foreach (var check in (await reminders).Where(check => check.Count > 0 && IsCurrent(check.Account, check.Cursor)))
                 {
@@ -81,11 +82,12 @@ public partial class MailForm
                         : check;
                 }
                 var ready = await PreparePendingMailRemindersAsync();
-                if (!IsDisposed && !recoveringFromSleep && generation == mailFocusGeneration && unfocusedSince is not null)
+                if (!IsDisposed && !recoveringFromSleep && !backgroundShutdown)
                 {
                     foreach (var shown in ShowMailReminders(ready))
                     {
-                        if (shown.HasUnread)
+                        if (shown.HasUnread && notifiedUnread.Record(shown.Account.Id, shown.Account.ConnectionKey(), shown.Folder,
+                            shown.MessageIds ?? (shown.Preview is { } preview ? new HashSet<Guid> { preview.MessageId } : new HashSet<Guid>())))
                             accountsWithNewUnread.Add(shown.Account);
                         pendingMailReminders.Remove((shown.Account, shown.Folder));
                     }
@@ -112,23 +114,41 @@ public partial class MailForm
         badgeCheck = check;
         try
         {
-            await Task.WhenAll(accounts.ToArray().Select(CheckAccountAsync));
+            await Task.WhenAll(accounts.ToArray().Select(account =>
+                RunAccountCheckAsync(() => CheckAccountAsync(account), check.Token)));
             check.Token.ThrowIfCancellationRequested();
             accountsWithNewUnread.RemoveWhere(account => !accounts.Contains(account) || account.Mailbox is null);
 
             async Task CheckAccountAsync(MailAccount account)
             {
                 check.Token.ThrowIfCancellationRequested();
-                if (account.Mailbox is not { } mailbox || account.DesktopNotifications && notificationManager is not null)
+                if (account.Mailbox is not { } mailbox)
                     return;
 
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(check.Token);
                 timeout.CancelAfter(TimeSpan.FromSeconds(8));
                 try
                 {
-                    bool hasNewMail = await mailbox.HasUnreadArrivalsAsync(since, timeout.Token);
+                    string connection = account.ConnectionKey();
+                    bool hasNewMail;
+                    if (account.DesktopNotifications && notificationManager is not null)
+                    {
+                        var snapshot = notifiedUnread.Snapshot(account.Id, connection);
+                        if (mailbox is not ServerMailbox server)
+                            return;
+                        var verified = await server.FindUnreadNotifiedMessagesAsync(snapshot, timeout.Token);
+                        check.Token.ThrowIfCancellationRequested();
+                        if (!ReferenceEquals(account.Mailbox, mailbox) || account.ConnectionKey() != connection || unfocusedSince != since)
+                            return;
+                        foreach (var (folder, ids) in snapshot)
+                            if (verified.TryGetValue(folder, out var remaining))
+                                notifiedUnread.Reconcile(account.Id, connection, folder, ids, remaining);
+                        hasNewMail = notifiedUnread.HasUnread(account.Id, connection);
+                    }
+                    else
+                        hasNewMail = await mailbox.HasUnreadArrivalsAsync(since, timeout.Token);
                     check.Token.ThrowIfCancellationRequested();
-                    if (ReferenceEquals(account.Mailbox, mailbox))
+                    if (ReferenceEquals(account.Mailbox, mailbox) && account.ConnectionKey() == connection && unfocusedSince == since)
                     {
                         if (hasNewMail)
                             accountsWithNewUnread.Add(account);
@@ -150,8 +170,20 @@ public partial class MailForm
         }
     }
 
+    private void MarkNotifiedMessageRead(MailAccount account, string connection, string folder, Guid id)
+    {
+        notifiedUnread.MarkRead(account.Id, connection, folder, id);
+        if (account.DesktopNotifications && !notifiedUnread.HasUnread(account.Id, connection))
+            accountsWithNewUnread.Remove(account);
+        SetUnreadBadge(unfocusedSince is not null && accountsWithNewUnread.Count > 0);
+    }
+
+    private static bool IsAppWindowActive() => ActiveForm is { } active &&
+        Application.OpenForms.Cast<Form>().Any(window => ReferenceEquals(window, active));
+
     private void SetUnreadBadge(bool visible)
     {
+        visible &= !backgroundShutdown && unfocusedSince is not null && !IsAppWindowActive();
         if (unreadBadgeVisible == visible || IsDisposed)
             return;
         unreadBadgeVisible = visible;
