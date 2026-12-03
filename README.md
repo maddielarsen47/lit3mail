@@ -2,12 +2,14 @@
 
 ### Free for commercial and personal use. Currently in BETA.
 
-Lit3Mail is a **simple** Windows desktop email client AI-coded as a hobby project. 
+Lit3Mail is a **simple** Windows desktop email client, developed with AI as a hobby project. 
 It was designed and tested with Gmail and can also connect to
-other IMAP and SMTP servers that accept passwords.
+other IMAP and SMTP servers that accept passwords. It's portable, 
+somewhat technically-oriented, though user-friendly, and designed around 
+my personal email preferences.
 
 - **Password login only.** Lit3Mail supports passwords and provider-issued app
-  passwords. It does not support OAuth, so accounts such as Outlook.com cannot connect.
+  passwords. It does not currently support OAuth, so accounts such as Outlook.com cannot connect.
 - **No conversation view.** Messages appear individually in each folder, by design.
 - **Explicit read status.** Messages must be ticked as read explicitly, by design.
 - **No calendar/non-email integration.** Excluded to keep scope small.
@@ -23,7 +25,7 @@ The software is provided as-is, without warranty.
 
 ### Install and Connect
 
-1. Ensure `.NET 10 Desktop Runtime` and `Microsoft Edge WebView2 Evergreen Runtime` are installed.
+1. Ensure [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) and [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/#download) are installed. Choose the Windows Desktop Runtime installer and the WebView2 Evergreen Bootstrapper.
 2. Download the portable ZIP release, extract to the location of your choice (e.g. C:/Program Files/Lit3Mail).
 3. Create shortcuts as desired to Lit3Mail.exe, and run it.
 4. Configure your account details in **Settings**.
@@ -138,8 +140,7 @@ Lit3Mail/
   Properties/       Assembly metadata
 ```
 
-Namespaces remain `Lit3Mail`. The project file and icon stay at the project
-root; regression checks and documentation remain under `tests/` and `docs/`.
+Project file and icon at project root; regression checks and documentation under `tests/` and `docs/`.
 
 ### Build
 

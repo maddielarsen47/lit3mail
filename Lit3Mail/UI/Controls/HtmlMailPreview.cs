@@ -35,6 +35,7 @@ internal sealed class HtmlMailPreview : WebView2
     private bool allowInlineImages;
     private bool darkScrollbars;
     internal event EventHandler? PreviewPointerPressed;
+    internal event EventHandler? SaveEmailRequested;
     public HtmlMailPreview() : this(null) { }
 
     internal HtmlMailPreview(string? dataFolder)
@@ -458,6 +459,8 @@ internal sealed class HtmlMailPreview : WebView2
                 if (e.Source == navigationTarget)
                     documentPainted?.TrySetResult(true);
             }
+            else if (message == "save-email")
+                BeginInvoke(() => SaveEmailRequested?.Invoke(this, EventArgs.Empty));
             else if (message == "find-preview")
                 BeginInvoke(() => _ = ShowFindAsync());
             else if (message == "dismiss-preview-menu")
@@ -514,6 +517,11 @@ internal sealed class HtmlMailPreview : WebView2
                         document.body.style.setProperty('box-sizing', 'border-box', 'important');
                     }
                     document.addEventListener('keydown', event => {
+                        if (event.ctrlKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 's') {
+                            event.preventDefault();
+                            chrome.webview.postMessage('save-email');
+                            return;
+                        }
                         if (event.ctrlKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'f') {
                             event.preventDefault();
                             chrome.webview.postMessage('find-preview');
@@ -708,6 +716,9 @@ internal sealed class HtmlMailPreview : WebView2
             }
         }).Enabled = !string.IsNullOrEmpty(selection);
         menu.Items.Add("Find...", null, (_, _) => BeginInvoke(() => _ = ShowFindAsync()));
+        if (SaveEmailRequested is not null)
+            menu.Items.Add(new ToolStripMenuItem("Export mail...", null,
+                (_, _) => SaveEmailRequested?.Invoke(this, EventArgs.Empty)) { ShortcutKeyDisplayString = "Ctrl+S" });
         if (!string.IsNullOrWhiteSpace(link))
         {
             menu.Items.Add("Copy link", null, (_, _) =>

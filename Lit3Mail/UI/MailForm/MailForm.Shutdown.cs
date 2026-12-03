@@ -13,8 +13,8 @@ public partial class MailForm
     private static readonly TimeSpan ShutdownCancellationGrace = TimeSpan.FromSeconds(10);
 
     private bool HasPendingShutdownWork => composeAutoSaveTask is { IsCompleted: false } || composeSession.OperationPending || sendingSessions.Count > 0 || updatingMessageFolders ||
-        !messageFolderChange.IsCompleted || !exportCompletion.IsCompleted || flagUpdates.Count > 0 ||
-        !responseFlagCompletion.IsCompleted || stagingUpdate;
+        !messageFolderChange.IsCompleted || !exportCompletion.IsCompleted || flagUpdates.Count > 0 || pendingFlagOperations.Count > 0 ||
+        !responseFlagCompletion.IsCompleted || pendingProtocolActions > 0 || stagingUpdate;
 
     private async Task FinishBackgroundShutdownAsync()
     {
@@ -22,8 +22,9 @@ public partial class MailForm
         // Leave the original close message before entering COM cleanup or closing again.
         await Task.Yield();
         // Keep the form and message loop alive for existing async continuations, but remove all windows.
+        // Hiding already removes the taskbar button. Changing ShowInTaskbar here
+        // recreates the native window during shutdown and can briefly flash it.
         Hide();
-        ShowInTaskbar = false;
         composeWindow?.Hide();
         ClosePreviewWindows();
         var runningTimers = components.Components.OfType<System.Windows.Forms.Timer>()
@@ -56,7 +57,6 @@ public partial class MailForm
         if (failedSends.Count > 0)
         {
             backgroundShutdown = false;
-            ShowInTaskbar = true;
             Show();
             foreach (var timer in runningTimers)
                 timer.Start();
@@ -74,7 +74,6 @@ public partial class MailForm
             AccessibilityShutdown.Restore();
             backgroundShutdown = false;
             shutdownReady = false;
-            ShowInTaskbar = true;
             Show();
             foreach (var timer in runningTimers)
                 timer.Start();

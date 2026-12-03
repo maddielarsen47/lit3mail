@@ -55,15 +55,20 @@ namespace Lit3Mail
             }
             MailForm form;
             string? mailto = args.FirstOrDefault(argument => argument.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase));
-            if (mailto is not null && MailtoActivation.TryForwardAsync(mailto).GetAwaiter().GetResult())
-                return;
+            // Updater control arguments are not paths to email messages.
+            string? emlPath = args.FirstOrDefault(argument => !ReleaseUpdate.IsAdministratorUpdateArgument(argument) &&
+                !argument.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase));
             try
             {
+                // Forward activation before acquiring the database lease.
+                string? activation = mailto ?? (emlPath is not null ? Path.GetFullPath(emlPath) : null);
+                if (activation is not null && MailtoActivation.TryForwardAsync(activation).GetAwaiter().GetResult())
+                    return;
                 LocalDataReset.ApplyPending();
                 form = new MailForm();
             }
             catch (Exception error) when (error is Microsoft.Data.Sqlite.SqliteException or
-                IOException or UnauthorizedAccessException or InvalidOperationException or FormatException or
+                IOException or UnauthorizedAccessException or InvalidOperationException or FormatException or ArgumentException or NotSupportedException or
                 System.Text.Json.JsonException or System.ComponentModel.Win32Exception)
             {
                 ThemedPopup.Show($"Could not prepare local data or open the account database. {error.Message}",
@@ -71,16 +76,18 @@ namespace Lit3Mail
                 return;
             }
 
-            // Updater control arguments are not paths to email messages. Accept the
-            // legacy flag too, since an older installation can launch this version.
-            string? emlPath = args.FirstOrDefault(argument => !ReleaseUpdate.IsAdministratorUpdateArgument(argument) &&
-                !argument.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase));
             if (emlPath is not null)
                 form.Shown += async (_, _) => await form.OpenEmlAsync(emlPath);
             if (mailto is not null)
                 form.Shown += (_, _) => form.OpenMailto(mailto);
             _ = form.Handle;
-            using var mailtoActivation = MailtoActivation.Start(link => form.PostIfHandleAvailable(() => form.OpenMailto(link)));
+            using var mailtoActivation = MailtoActivation.Start(value => form.PostIfHandleAvailable(async () =>
+            {
+                if (value.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase))
+                    form.OpenMailto(value);
+                else
+                    await form.OpenEmlAsync(value);
+            }));
             Application.Run(form);
         }
     }

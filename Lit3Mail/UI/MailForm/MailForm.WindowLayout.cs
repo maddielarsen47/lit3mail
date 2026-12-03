@@ -44,7 +44,7 @@ public partial class MailForm
         bool applyingPreviewHeight = false;
         int appliedPreviewLayoutHeight = 0;
         bool previewResizeQueued = false;
-        int selectionBarIndex = mailPane.Panel1.Controls.GetChildIndex(messageSelectionBar);
+        int selectionBarIndex = mailPane.Panel1.Controls.GetChildIndex(selectionStatusHost);
 
         void RestorePanes()
         {
@@ -136,16 +136,16 @@ public partial class MailForm
             {
                 if (hideList)
                 {
-                    messageSelectionBar.Dock = DockStyle.Top;
-                    mailPane.Panel2.Controls.Add(messageSelectionBar);
+                    selectionStatusHost.Dock = DockStyle.Top;
+                    mailPane.Panel2.Controls.Add(selectionStatusHost);
                     mailPane.Panel1Collapsed = true;
                 }
                 else
                 {
                     mailPane.Panel1Collapsed = false;
-                    messageSelectionBar.Dock = DockStyle.Bottom;
-                    mailPane.Panel1.Controls.Add(messageSelectionBar);
-                    mailPane.Panel1.Controls.SetChildIndex(messageSelectionBar, selectionBarIndex);
+                    selectionStatusHost.Dock = DockStyle.Bottom;
+                    mailPane.Panel1.Controls.Add(selectionStatusHost);
+                    mailPane.Panel1.Controls.SetChildIndex(selectionStatusHost, selectionBarIndex);
                 }
             }
             finally

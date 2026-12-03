@@ -120,6 +120,8 @@ public partial class MailForm
             return "The computer appears to be offline. Reconnect and try again.";
         return error switch
         {
+            DeliveryUncertainException => error.Message,
+            NotSupportedException => error.Message,
             MailKit.Security.AuthenticationException => "The server rejected the sign-in. Check your account settings.",
             MailKit.Security.SslHandshakeException => "Could not establish a secure connection. Check your server settings.",
             TimeoutException or System.Net.Sockets.SocketException or IOException =>

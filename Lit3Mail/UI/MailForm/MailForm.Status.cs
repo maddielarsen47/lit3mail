@@ -39,9 +39,9 @@ public partial class MailForm
                 Math.Max(1, composeOperationBar.ClientSize.Width - composeOperationBar.Padding.Horizontal), 0);
     }
 
-    private object? BeginBatchActivity(string message)
+    private object? BeginBatchActivity(string message, bool replaceExisting = false)
     {
-        if (batchActivity is not null || updatingMessageFolders || exportCancellation is not null)
+        if ((!replaceExisting && batchActivity is not null) || updatingMessageFolders || exportCancellation is not null)
             return null;
 
         ShowBatchStatus(message, inProgress: true);

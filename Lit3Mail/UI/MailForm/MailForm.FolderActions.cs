@@ -86,6 +86,9 @@ public partial class MailForm
                 .Select(pair => pair.Value.Save).ToArray();
             var counts = folderCountRefreshes.Where(pair => pair.Key.Item1 == entry.Account &&
                 ReferenceEquals(pair.Key.Item2, mailbox)).Select(pair => pair.Value).ToArray();
+            var otherFlags = pendingFlagOperations.Where(pair => ReferenceEquals(pair.Key.Mailbox, mailbox))
+                .Select(pair => pair.Value).ToArray();
+            await Task.WhenAll(otherFlags);
             try { await Task.WhenAll(pending); }
             catch (Exception) { } // Individual flag changes report their own errors.
             foreach (var preceding in precedingReads)

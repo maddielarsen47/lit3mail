@@ -595,6 +595,13 @@ public partial class MailForm
             AutoSize = true,
             Text = "Also makes Lit3Mail available for mailto links in Windows Default apps. Unregistering keeps files and saved mail."
         });
+        var installedLocation = new TextBox
+        {
+            ReadOnly = true, AccessibleName = "Installed location",
+            Text = Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory)
+        };
+        AddSettingsRow(fields, "Installed location", CreateTextField(installedLocation));
+
         void RefreshInstalledAppsButton()
         {
             try

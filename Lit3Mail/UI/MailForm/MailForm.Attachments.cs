@@ -116,6 +116,16 @@ public partial class MailForm
         static Label AttachmentLabel() => new() { Text = "Attachments", AutoSize = true, Margin = new Padding(0, 7, 6, 0) };
     }
 
+    private async Task OpenAttachmentFileAsync(string path)
+    {
+        if (string.Equals(Path.GetExtension(path), ".eml", StringComparison.OrdinalIgnoreCase))
+            await OpenEmlAsync(path);
+        else
+        {
+            using var process = Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+        }
+    }
+
     private async Task OpenComposeAttachmentAsync()
     {
         if (composeAttachmentPicker.SelectedItem is not MailFileAttachment attachment)
@@ -132,7 +142,7 @@ public partial class MailForm
             await File.WriteAllTextAsync(path + ":Zone.Identifier", "[ZoneTransfer]\r\nZoneId=3\r\n", mailboxLifetime.Token);
             if (IsDisposed)
                 return;
-            using var process = Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+            await OpenAttachmentFileAsync(path);
             openedAttachmentFiles.Add(path);
             opened = true;
         }
@@ -437,7 +447,7 @@ public partial class MailForm
             await DownloadAttachmentToFileAsync(mailbox, message.Id, attachment.PartId, path, open, mailboxLifetime.Token);
             if (open && !IsDisposed)
             {
-                using var process = Process.Start(new ProcessStartInfo(path) { UseShellExecute = true });
+                await OpenAttachmentFileAsync(path);
                 openedAttachmentFiles.Add(path);
                 opened = true;
             }

@@ -15,8 +15,10 @@ namespace Lit3Mail;
 
 internal sealed record MailEndpoint(string Host, int Port, string User, string Password, bool StartTls);
 
-internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing) : IMailbox
+internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint outgoing, Func<ImapClient>? imapClientFactory = null) : IMailbox
 {
+    private ImapClient CreateImapClient() => imapClientFactory?.Invoke() ?? new ImapClient();
+
     internal const string GmailLabelPrefix = "gmail-label:";
     private const string ForwardedKeyword = "$Forwarded";
     private const int MaxPreviewTextBytes = 4 * 1024 * 1024;
@@ -57,7 +59,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
 
     public async Task TestAsync(CancellationToken token)
     {
-        using var imap = new ImapClient();
+        using var imap = CreateImapClient();
         await ConnectAsync(imap, incoming, token);
         using var smtp = new SmtpClient();
         await ConnectAsync(smtp, outgoing, token);
@@ -134,7 +136,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
 
     public async Task<IReadOnlyDictionary<string, FolderCount>> GetFolderCountsAsync(CancellationToken token)
     {
-        using var client = new ImapClient();
+        using var client = CreateImapClient();
         await ConnectAsync(client, incoming, token);
         var counts = new Dictionary<string, FolderCount>();
         bool listStatus = client.Capabilities.HasFlag(ImapCapabilities.ListStatus);
@@ -163,7 +165,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
 
     public async Task<FolderCount> GetInboxCountAsync(CancellationToken token)
     {
-        using var client = new ImapClient();
+        using var client = CreateImapClient();
         await ConnectAsync(client, incoming, token);
         var inbox = client.Inbox;
         await inbox.StatusAsync(StatusItems.Count | StatusItems.Unread, token);
@@ -178,7 +180,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
     public async Task<(Dictionary<string, FolderPosition> Positions, IReadOnlyList<FolderArrival> Arrivals)> CheckFolderArrivalsAsync(
         IReadOnlyDictionary<string, FolderPosition> previous, DateTimeOffset? notifyAfter, CancellationToken token)
     {
-        using var client = new ImapClient();
+        using var client = CreateImapClient();
         await ConnectAsync(client, incoming, token);
         var listed = await ListPersonalFoldersAsync(client, StatusItems.None, token);
         var standard = await FindFoldersAsync(client, token, listedFolders: listed);
@@ -289,7 +291,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
         var result = new Dictionary<string, IReadOnlySet<Guid>>();
         if (tracked.Count == 0)
             return result;
-        using var client = new ImapClient();
+        using var client = CreateImapClient();
         await ConnectAsync(client, incoming, token);
         foreach (var (name, ids) in tracked)
         {
@@ -308,7 +310,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
 
     public async Task<bool> HasUnreadArrivalsAsync(DateTimeOffset since, CancellationToken token)
     {
-        using var client = new ImapClient();
+        using var client = CreateImapClient();
         await ConnectAsync(client, incoming, token);
         var folder = client.Inbox;
         await folder.OpenAsync(FolderAccess.ReadOnly, token);
@@ -340,7 +342,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
     {
         if (MailSearch.Parse(query) is { Valid: true, IsEmpty: true })
             return await ListIncrementallyAsync(folder, token, publishBatch, limit, summaryLoadingChanged, summaryProgress);
-        using var client = new ImapClient();
+        using var client = CreateImapClient();
         await ConnectAsync(client, incoming, token);
         var remote = await ResolveFolderAsync(client, folder, token);
         if (remote is null)
@@ -355,7 +357,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
 
         const MessageSummaryItems items = MessageSummaryItems.UniqueId | MessageSummaryItems.Envelope |
             MessageSummaryItems.Flags | MessageSummaryItems.InternalDate | MessageSummaryItems.BodyStructure;
-        var request = new FetchRequest(items, [HeaderId.ReplyTo, HeaderId.References]);
+        var request = new FetchRequest(items, MessageProtocolDetails.HeaderNames);
         if (parsed.IsEmpty && publishBatch is not null && prioritizedMessage is { } target)
         {
             UniqueId uid;
@@ -541,7 +543,9 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
                 Replied: item.Flags?.HasFlag(MessageFlags.Answered) == true,
                 Forwarded: item.Keywords?.Contains(ForwardedKeyword, StringComparer.OrdinalIgnoreCase) == true,
                 HasStandaloneImages: standaloneImages,
-                ReplyThread: CreateReplyHeaders(envelope.MessageId, item.Headers?[HeaderId.References], envelope.InReplyTo));
+                ReplyThread: CreateReplyHeaders(envelope.MessageId, item.Headers?[HeaderId.References], envelope.InReplyTo),
+                Contacts: MailContact.FromHeaders(envelope.From, envelope.To, envelope.Cc, envelope.Bcc, envelope.ReplyTo, item.Headers, item.InternalDate),
+                Protocols: MessageProtocolDetails.FromHeaders(item.Headers));
         }).ToArray();
     }
 
@@ -633,7 +637,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
 
     public async Task<MailContent> LoadContentAsync(Guid id, CancellationToken token)
     {
-        using var client = new ImapClient();
+        using var client = CreateImapClient();
         var (folder, uid) = await OpenMessageFolderAsync(client, id, FolderAccess.ReadOnly, token);
         return await LoadContentAsync(folder, uid, id, token);
     }
@@ -727,7 +731,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
 
     public async Task<IReadOnlyList<MailAttachmentInfo>> GetAttachmentsAsync(Guid id, CancellationToken token)
     {
-        using var client = new ImapClient();
+        using var client = CreateImapClient();
         var (folder, uid) = await OpenMessageFolderAsync(client, id, FolderAccess.ReadOnly, token);
         return (await GetPreviewStructureAsync(folder, uid, id, token)).Attachments;
     }
@@ -832,7 +836,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
         if (ids.Count == 0)
             yield break;
 
-        using var client = new ImapClient();
+        using var client = CreateImapClient();
         var (folder, _) = await OpenMessageFolderAsync(client, ids[0], FolderAccess.ReadOnly, token);
         var known = new Dictionary<UniqueId, Guid>();
         foreach (Guid id in ids)
@@ -961,7 +965,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
 
     public async Task<bool> MarkResponseAsync(ResponseOrigin response, CancellationToken token)
     {
-        using var client = new ImapClient();
+        using var client = CreateImapClient();
         await ConnectAsync(client, incoming, token);
         var folder = await ResolveFolderAsync(client, response.Folder, token);
         if (folder is null)
@@ -982,7 +986,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
 
     public async Task<IReadOnlyCollection<Guid>> MarkAllReadAsync(string folderName, CancellationToken token)
     {
-        using var client = new ImapClient();
+        using var client = CreateImapClient();
         await ConnectAsync(client, incoming, token);
         var folder = await ResolveFolderAsync(client, folderName, token)
             ?? throw new InvalidOperationException("The folder is unavailable on this server.");
@@ -1010,7 +1014,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
 
     private async Task UpdateFlagsCoreAsync(string folderName, Guid id, bool? read, bool? star, CancellationToken token)
     {
-        using var client = new ImapClient();
+        using var client = CreateImapClient();
         IMailFolder folder;
         UniqueId uid;
         if (messages.ContainsKey(id))
@@ -1046,7 +1050,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
         if (ids.Count == 0)
             return new(true);
 
-        using var client = new ImapClient();
+        using var client = CreateImapClient();
         await ConnectAsync(client, incoming, token);
         var source = await ResolveFolderAsync(client, folder, token)
             ?? throw new InvalidOperationException("The source folder is unavailable on this server.");
@@ -1079,7 +1083,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
         if (sourceFolder == destinationFolder)
             throw new InvalidOperationException("Choose a different destination folder.");
 
-        using var client = new ImapClient();
+        using var client = CreateImapClient();
         await ConnectAsync(client, incoming, token);
         var source = await ResolveFolderAsync(client, sourceFolder, token)
             ?? throw new InvalidOperationException("The source folder is unavailable on this server.");
@@ -1163,7 +1167,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
     private async Task<bool> AreSourceMessagesAbsentAsync(string folderName, uint expectedValidity,
         IList<UniqueId> uids, CancellationToken token)
     {
-        using var client = new ImapClient();
+        using var client = CreateImapClient();
         await ConnectAsync(client, incoming, token);
         var source = await client.GetFolderAsync(folderName, token);
         await source.OpenAsync(FolderAccess.ReadOnly, token);
@@ -1206,7 +1210,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
 
     public async Task<IReadOnlySet<Guid>> GetExportMessageIdsAsync(string folder, CancellationToken token)
     {
-        using var client = new ImapClient();
+        using var client = CreateImapClient();
         await ConnectAsync(client, incoming, token);
         var source = await ResolveFolderAsync(client, folder, token)
             ?? throw new InvalidOperationException("The folder is unavailable on the server.");
@@ -1217,7 +1221,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
 
     public async Task ExportMessageAsync(string folder, Guid id, Stream output, CancellationToken token)
     {
-        using var client = new ImapClient();
+        using var client = CreateImapClient();
         await ConnectAsync(client, incoming, token);
         var source = await ResolveFolderAsync(client, folder, token)
             ?? throw new InvalidOperationException("The folder is unavailable on the server.");
@@ -1230,7 +1234,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
     public async Task ExportAsync(string folder, IReadOnlySet<Guid>? ids, System.IO.Compression.ZipArchive archive,
         IProgress<(int Done, int Total)> progress, CancellationToken token)
     {
-        using var client = new ImapClient();
+        using var client = CreateImapClient();
         await ConnectAsync(client, incoming, token);
         var source = await ResolveFolderAsync(client, folder, token)
             ?? throw new InvalidOperationException("The folder is unavailable on the server.");
@@ -1328,7 +1332,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
     private async Task<DraftSaveResult> SaveDraftCopyAsync(MimeMessage message, string messageId, OutgoingMail mail,
         Guid? replacing, bool allowAppend, CancellationToken token)
     {
-        using var client = new ImapClient();
+        using var client = CreateImapClient();
         await ConnectAsync(client, incoming, token, timeoutMilliseconds: 45000);
         var drafts = (await FindFoldersAsync(client, token, "Drafts")).GetValueOrDefault("Drafts")
             ?? throw new InvalidOperationException("Lit3Mail could not find the server's Drafts folder.");
@@ -1387,7 +1391,9 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
             ? new MailSummary(RegisterMessage(drafts, id), "Drafts", false, false, mail.Files is { Count: > 0 }, mail.Subject, mail.To,
                 message.Date.LocalDateTime, mail.From, Addresses(message.To), Addresses(message.Cc), mail.ReplyTo,
                 BccAddresses: Addresses(message.Bcc), ExplicitReplyToAddresses: Addresses(message.ReplyTo),
-                ReplyThread: CreateReplyHeaders(message.MessageId, string.Join(" ", message.References.Select(id => $"<{id}>")), message.InReplyTo))
+                ReplyThread: CreateReplyHeaders(message.MessageId, string.Join(" ", message.References.Select(id => $"<{id}>")), message.InReplyTo),
+                Contacts: MailContact.FromHeaders(message.From, message.To, message.Cc, message.Bcc, message.ReplyTo, message.Headers),
+                Protocols: MessageProtocolDetails.FromHeaders(message.Headers))
             : null;
         if (summary is null)
             warning ??= "The server accepted the draft, but Lit3Mail could not locate it in Drafts yet.";
@@ -1396,7 +1402,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
 
     public async Task<OutgoingMail> LoadDraftAsync(Guid id, CancellationToken token)
     {
-        using var client = new ImapClient();
+        using var client = CreateImapClient();
         var (folder, uid) = await OpenMessageFolderAsync(client, id, FolderAccess.ReadOnly, token);
         var summaries = await folder.FetchAsync([uid], MessageSummaryItems.Size, token);
         if (summaries.FirstOrDefault()?.Size is not { } size || size > ComposeAttachmentLimits.MaxDraftMessageBytes)
@@ -1418,12 +1424,14 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
             Addresses(message.To), Addresses(message.Cc), message.Subject ?? "", content.Body, content.Html,
             content.InlineImages, Bcc: Addresses(message.Bcc), Files: files,
             Thread: message.InReplyTo is not null || message.References.Count > 0
-                ? new(message.InReplyTo, message.References.ToArray()) : null);
+                ? new(message.InReplyTo, message.References.ToArray()) : null,
+            RequestDelivery: message.Headers["X-Lit3Mail-Request-Delivery"] == "yes",
+            RequestReadReceipt: message.Headers["Disposition-Notification-To"] is not null);
     }
 
     public async Task RemoveDraftAsync(Guid id, CancellationToken token)
     {
-        using var client = new ImapClient();
+        using var client = CreateImapClient();
         var (folder, uid) = await OpenMessageFolderAsync(client, id, FolderAccess.ReadWrite, token);
         if (!client.Capabilities.HasFlag(ImapCapabilities.UidPlus))
             throw new InvalidOperationException("The server does not support removing a single draft.");
@@ -1439,13 +1447,32 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
 
     public async Task<SentMailResult> SendAsync(OutgoingMail mail, CancellationToken token)
     {
-        string messageId = MimeKit.Utils.MimeUtils.GenerateMessageId();
+        string messageId = mail.SubmissionId ?? MimeKit.Utils.MimeUtils.GenerateMessageId();
         using var message = await Task.Run(() => CreateOutgoingMessage(mail, messageId), token);
-
-        using (var client = new SmtpClient())
+        if (mail.RetryUncertain)
         {
+            var previous = await FindAcceptedSubmissionAsync(message, messageId, mail, token);
+            if (previous is not null) return previous;
+        }
+        using (var client = new NotificationSmtpClient(mail.RequestDelivery))
+        {
+            if (mail.RequestDelivery) client.DeliveryStatusNotificationType = DeliveryStatusNotificationType.HeadersOnly;
             await ConnectAsync(client, outgoing, token);
-            await client.SendAsync(CreateSmtpFormatOptions(), message, token);
+            var options = MailProtocols.SubmissionFormat(message, client.Capabilities, mail.RequestDelivery);
+            client.Timeout = 600_000; // RFC 5321 allows a slow final DATA acknowledgement.
+            var progress = new SubmissionProgress();
+            try { await client.SendAsync(options, message, token, progress); }
+            catch (Exception error) when (IsUncertainSubmission(error, progress.Started || client.RecipientAccepted))
+            {
+                using var confirmation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                try
+                {
+                    if (await FindAcceptedSubmissionAsync(message, messageId, mail, confirmation.Token) is { } found)
+                        return found;
+                }
+                catch (Exception) { } // Absence or a failed search cannot prove non-delivery.
+                throw new DeliveryUncertainException(messageId, error);
+            }
         }
 
         // SMTP has accepted the message. A failure to file the copy must never cause a resend.
@@ -1506,6 +1533,8 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
         AddRecipients(message.To, mail.To, draft);
         AddRecipients(message.Cc, mail.Cc, draft);
         AddRecipients(message.Bcc, mail.Bcc, draft);
+        if (mail.RequestReadReceipt) message.Headers.Add("Disposition-Notification-To", message.From.ToString());
+        if (draft && mail.RequestDelivery) message.Headers.Add("X-Lit3Mail-Request-Delivery", "yes");
         return message;
     }
 
@@ -1518,7 +1547,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
 
     private async Task<SentMailResult> FileSentCopyAsync(MimeMessage message, string messageId, OutgoingMail mail, bool allowAppend, CancellationToken token)
     {
-        using var imap = new ImapClient();
+        using var imap = CreateImapClient();
         await ConnectAsync(imap, incoming, token);
         var sent = (await FindFoldersAsync(imap, token, "Sent")).GetValueOrDefault("Sent");
         if (sent is null)
@@ -1559,7 +1588,9 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
                 mail.To, message.Date.LocalDateTime, mail.From, Addresses(message.To), Addresses(message.Cc),
                 string.IsNullOrWhiteSpace(mail.ReplyTo) ? mail.From : mail.ReplyTo,
                 BccAddresses: Addresses(message.Bcc), ExplicitReplyToAddresses: Addresses(message.ReplyTo),
-                ReplyThread: CreateReplyHeaders(message.MessageId, string.Join(" ", message.References.Select(id => $"<{id}>")), message.InReplyTo)))
+                ReplyThread: CreateReplyHeaders(message.MessageId, string.Join(" ", message.References.Select(id => $"<{id}>")), message.InReplyTo),
+                Contacts: MailContact.FromHeaders(message.From, message.To, message.Cc, message.Bcc, message.ReplyTo, message.Headers),
+                Protocols: MessageProtocolDetails.FromHeaders(message.Headers)))
             : new(null);
     }
 

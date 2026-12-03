@@ -47,17 +47,22 @@ public partial class MailForm
                     81920, FileOptions.Asynchronous);
                 if (stream.Length > ComposeAttachmentLimits.MaxDraftMessageBytes)
                     throw new IOException("The email exceeds the 80 MiB file limit.");
-                using var message = await MimeMessage.LoadAsync(stream, token);
+                byte[] original = new byte[checked((int)stream.Length)];
+                await stream.ReadExactlyAsync(original, token);
+                using var source = new MemoryStream(original, writable: false);
+                using var message = await MimeMessage.LoadAsync(source, token);
                 var content = await ServerMailbox.ReadMessageContentAsync(message, token);
                 var summary = new MailSummary(Guid.NewGuid(), "", true, false, message.Attachments.Any(),
                     message.Subject ?? "(No subject)", "", message.Date.LocalDateTime,
-                    message.From.ToString(), message.To.ToString(), message.Cc.ToString(), message.ReplyTo.ToString());
-                return (Summary: summary, Content: content);
+                    message.From.ToString(), message.To.ToString(), message.Cc.ToString(), message.ReplyTo.ToString(),
+                    Contacts: MailContact.FromHeaders(message.From, message.To, message.Cc, message.Bcc, message.ReplyTo, message.Headers),
+                    Protocols: MessageProtocolDetails.FromHeaders(message.Headers) with { DeliveryReport = MailProtocols.DescribeReport(message) });
+                return (Summary: summary, Content: content, Original: original);
             }, token);
             if (IsDisposed || token.IsCancellationRequested)
                 return;
 
-            PopOutPreview(loaded.Summary, loaded.Content);
+            PopOutPreview(loaded.Summary, loaded.Content, loaded.Original);
         }
         catch (OperationCanceledException) when (mailboxLifetime.IsCancellationRequested) { }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or FormatException or ArgumentException)

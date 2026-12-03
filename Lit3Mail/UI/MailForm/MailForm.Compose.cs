@@ -14,6 +14,8 @@ public partial class MailForm
     private readonly TextBox composeBcc = new() { AccessibleName = "Bcc", Dock = DockStyle.Fill };
     private readonly TextBox composeReplyTo = new() { AccessibleName = "Reply-To", Dock = DockStyle.Fill };
     private readonly TextBox composeSubject = new() { AccessibleName = "Subject", Dock = DockStyle.Fill };
+    private readonly CheckBox requestDelivery = new() { Text = "Request delivery notification", AutoSize = true };
+    private readonly CheckBox requestReadReceipt = new() { Text = "Request read receipt", AutoSize = true };
     private readonly CheckBox composeAddressDetails = new()
     {
         Text = "More", Appearance = Appearance.Button,
@@ -27,8 +29,9 @@ public partial class MailForm
     private sealed record ComposeDraft(MailAccount? Sender, string To, string Cc, string Bcc, string ReplyTo,
         bool UsesDefaultReplyTo, string Subject, string BodyRtf, ComposeSignatureRange Signature,
         IReadOnlyList<MailFileAttachment> Files, ComposeHtmlQuote? HtmlQuote = null,
-        ResponseOrigin? Response = null);
-    private sealed record EditingDraft(MailAccount Account, IMailbox Mailbox, Guid Id);
+        ResponseOrigin? Response = null, bool RequestDelivery = false, bool RequestReadReceipt = false,
+        string? SubmissionId = null, bool DeliveryUncertain = false);
+    private sealed record EditingDraft(MailAccount Account, IMailbox Mailbox, Guid Id, MailSummary? Summary = null);
     private readonly MailBodyEditor composeBody = new()
     {
         AccessibleName = "Message", Dock = DockStyle.Fill, Multiline = true, AcceptsTab = false,
@@ -96,6 +99,8 @@ public partial class MailForm
         public EditingDraft? EditingServerDraft;
         public Guid? EditingLocalDraft;
         public (Guid SenderId, Guid DraftId, string ConnectionKey)? LocalDraftServerLink;
+        public string? SubmissionId;
+        public bool DeliveryUncertain;
         public bool LoadingDraft;
         public bool OperationPending;
         public string? OperationFailure;
@@ -201,7 +206,8 @@ public partial class MailForm
 
     private void OpenCompose(Control focus, bool resetBaseline = true)
     {
-        composeStatus.Text = "";
+        composeStatus.Text = composeSession.DeliveryUncertain
+            ? "Delivery of the previous send is uncertain. Check Sent before retrying; a retry could send a duplicate." : "";
         composeAutoSaveStatus.Text = database is null ? "" : "Drafts save automatically on this computer.";
         sendMail.Enabled = ComposeSender?.Mailbox is not null;
         saveDraft.Enabled = database is not null || sendMail.Enabled;
@@ -273,7 +279,8 @@ public partial class MailForm
     {
         return new(ComposeSender, composeTo.Text, composeCc.Text, composeBcc.Text, composeReplyTo.Text,
             composeSession.UsesDefaultReplyTo, composeSubject.Text, composeBody.Rtf ?? "", composeSession.Signature, composeFiles.ToArray(),
-            composeSession.HtmlQuote, composeSession.Response);
+            composeSession.HtmlQuote, composeSession.Response, requestDelivery.Checked, requestReadReceipt.Checked,
+            composeSession.SubmissionId, composeSession.DeliveryUncertain);
     }
 
     private static bool SameDraft(ComposeDraft draft, ComposeDraft baseline) =>
@@ -300,6 +307,10 @@ public partial class MailForm
         (composeTo.Text, composeCc.Text, composeBcc.Text, composeSubject.Text) =
             (draft.To, draft.Cc, draft.Bcc, draft.Subject);
         SetComposeAttachments(draft.Files);
+        requestDelivery.Checked = draft.RequestDelivery;
+        requestReadReceipt.Checked = draft.RequestReadReceipt;
+        composeSession.SubmissionId = draft.SubmissionId;
+        composeSession.DeliveryUncertain = draft.DeliveryUncertain;
         composeSession.UsesDefaultReplyTo = draft.UsesDefaultReplyTo;
         SetReplyTo(composeSession.UsesDefaultReplyTo && ComposeSender is { } sender ? DefaultReplyTo(sender) : draft.ReplyTo);
         composeSession.UpdatingBody = true;
@@ -404,6 +415,9 @@ public partial class MailForm
         composeSession.Response = null;
         SetComposeAttachments(null);
         PopulateSenders(account);
+        requestDelivery.Checked = requestReadReceipt.Checked = false;
+        composeSession.SubmissionId = null;
+        composeSession.DeliveryUncertain = false;
         var sender = ComposeSender ?? account;
         composeSession.UsesDefaultReplyTo = true;
         SetReplyTo(DefaultReplyTo(sender));
@@ -450,9 +464,16 @@ public partial class MailForm
     private void RestoreServerDraft(MailAccount account, OutgoingMail mail)
     {
         PopulateSenders(account);
+        requestDelivery.Checked = requestReadReceipt.Checked = false;
+        composeSession.SubmissionId = null;
+        composeSession.DeliveryUncertain = false;
         (composeTo.Text, composeCc.Text, composeBcc.Text, composeSubject.Text) =
             (mail.To, mail.Cc, mail.Bcc, mail.Subject);
         SetComposeAttachments(mail.Files);
+        requestDelivery.Checked = mail.RequestDelivery;
+        requestReadReceipt.Checked = mail.RequestReadReceipt;
+        composeSession.SubmissionId = null;
+        composeSession.DeliveryUncertain = false;
         composeSession.UsesDefaultReplyTo = mail.ReplyTo == DefaultReplyTo(account);
         SetReplyTo(mail.ReplyTo);
         composeSession.UpdatingBody = true;
@@ -617,7 +638,7 @@ public partial class MailForm
             var id = session.EditingLocalDraft ?? Guid.NewGuid();
             var editor = new DraftEditorState(snapshot.To, snapshot.Cc, snapshot.Bcc, snapshot.ReplyTo,
                 snapshot.Subject, snapshot.UsesDefaultReplyTo, snapshot.BodyRtf, snapshot.Signature, snapshot.HtmlQuote,
-                snapshot.Response);
+                snapshot.Response, snapshot.RequestDelivery, snapshot.RequestReadReceipt, snapshot.SubmissionId, snapshot.DeliveryUncertain);
             var sender = snapshot.Sender;
             var link = session.LocalDraftServerLink;
             if (sender is not null && session.EditingServerDraft is { } serverDraft && ReferenceEquals(serverDraft.Account, sender))
@@ -772,6 +793,18 @@ public partial class MailForm
                 MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
             return;
 
+        if (composeSession.DeliveryUncertain && ThemedPopup.Show(ComposeDialogOwner,
+            "The previous send may already have been delivered. Check Sent first. Lit3Mail will check for that message before retrying, but a missing Sent copy cannot prove it was not delivered. Retry anyway?",
+            "Delivery uncertain", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            return;
+        if (composeSession.DeliveryUncertain && composeSession.CloseBaseline is { } previousDraft &&
+            !SameDraft(CaptureDraft(), previousDraft))
+        {
+            // Edited content is a new submission; finding the old Sent copy must not discard these edits.
+            composeSession.SubmissionId = null;
+            composeSession.DeliveryUncertain = false;
+        }
+        composeSession.SubmissionId ??= MimeKit.Utils.MimeUtils.GenerateMessageId();
         var sourceDraft = composeSession.EditingServerDraft;
         var originalMessage = composeSession.Response;
         var sentFolder = new FolderEntry(sender, "Sent");
@@ -797,14 +830,26 @@ public partial class MailForm
             try
             {
                 (content, _) = await preparedContent;
+                // A crash during SMTP leaves an explicitly uncertain local draft, never a silent retry.
+                if (!await SaveDraftLocallyAsync(snapshot with { DeliveryUncertain = true }, session))
+                    throw new IOException("Could not save the pending send on this computer. No email was sent.");
                 await sendGate.WaitAsync(mailboxLifetime.Token);
                 try
                 {
                     sent = await mailbox.SendAsync(new(from, replyTo, recipient, cc,
                         subject.Length == 0 ? "(No subject)" : subject, content.Body, content.Html, content.InlineImages,
-                        Bcc: bcc, Files: snapshot.Files, Thread: originalMessage?.Thread), mailboxLifetime.Token);
+                        Bcc: bcc, Files: snapshot.Files, Thread: originalMessage?.Thread,
+                        RequestDelivery: snapshot.RequestDelivery, RequestReadReceipt: snapshot.RequestReadReceipt,
+                        SubmissionId: snapshot.SubmissionId, RetryUncertain: snapshot.DeliveryUncertain), mailboxLifetime.Token);
                 }
                 finally { sendGate.Release(); }
+            }
+            catch (DeliveryUncertainException error)
+            {
+                snapshot = snapshot with { DeliveryUncertain = true, SubmissionId = error.SubmissionId };
+                session.DeliveryUncertain = true;
+                await PreserveFailedSendAsync(error.Message);
+                return;
             }
             catch (OperationCanceledException) when (mailboxLifetime.IsCancellationRequested)
             {
@@ -813,12 +858,17 @@ public partial class MailForm
             }
             catch (Exception error)
             {
-                await PreserveFailedSendAsync(MailOperationError(error, "Could not confirm delivery."));
+                // A failed retry cannot resolve uncertainty about an earlier submission.
+                await PreserveFailedSendAsync(error is NotSupportedException ? error.Message : MailOperationError(error, "Could not confirm delivery."));
                 return;
             }
 
             if (IsDisposed)
                 return;
+            ShowComposeOperationStatus(sent.Warning ?? "Mail sent.", persistent: sent.Warning is not null);
+            showRemainingSends = sent.Warning is null;
+            // Start optimistic cleanup as soon as delivery succeeds, before cache work.
+            var draftCleanup = sourceDraft is not null ? RemoveDraftAfterSend(sourceDraft, snapshot) : Task.FromResult(true);
             await RemoveLocalDraftAfterServerSuccessAsync(session);
             if (IsDisposed)
                 return;
@@ -837,8 +887,6 @@ public partial class MailForm
                 sender.CountsUpdatedAt = default;
             }
 
-            ShowComposeOperationStatus(sent.Warning ?? "Mail sent.", persistent: sent.Warning is not null);
-            showRemainingSends = sent.Warning is null;
             if (originalMessage is { MessageId: var originalId } && originalId != Guid.Empty)
                 responseFlagCompletion = Task.WhenAll(responseFlagCompletion, MarkOriginalResponseAsync(originalMessage));
             if (SelectedFolder == sentFolder && ReferenceEquals(sender.Mailbox, mailbox))
@@ -861,8 +909,7 @@ public partial class MailForm
                 }
                 _ = ShowFolder(SelectedMessage, refreshCounts: true, backgroundRefresh: true);
             }
-            if (sourceDraft is not null)
-                await RemoveDraftAfterSend(sourceDraft);
+            showRemainingSends &= await draftCleanup;
         }
         finally
         {
@@ -881,7 +928,8 @@ public partial class MailForm
                 return;
             string failure = $"{reason} Check Sent before retrying.";
             bool editorBusy = composeWindow is { Visible: true } || composeSession.OperationPending || settingsPage.Visible;
-            if ((backgroundShutdown || editorBusy) && await SaveDraftLocallyAsync(snapshot, session))
+            bool preserved = await SaveDraftLocallyAsync(snapshot, session);
+            if ((backgroundShutdown || editorBusy) && preserved)
             {
                 if (!backgroundShutdown)
                     ShowComposeOperationStatus($"{subject}: {failure} A copy was saved in Local Drafts.", persistent: true);
@@ -929,7 +977,8 @@ public partial class MailForm
             var editor = draft.Editor;
             RestoreDraft(new ComposeDraft(sender, editor.To, editor.Cc, editor.Bcc, editor.ReplyTo,
                 editor.UsesDefaultReplyTo, editor.Subject, editor.BodyRtf, editor.Signature, draft.Files,
-                HtmlQuote: editor.HtmlQuote, Response: editor.Response));
+                HtmlQuote: editor.HtmlQuote, Response: editor.Response, RequestDelivery: editor.RequestDelivery,
+                RequestReadReceipt: editor.RequestReadReceipt, SubmissionId: editor.SubmissionId, DeliveryUncertain: editor.DeliveryUncertain));
             composeSession.EditingLocalDraft = id;
             if (sender is not null && draft.ServerDraftId is { } serverId &&
                 draft.ServerConnectionKey is { } connectionKey && connectionKey == sender.ConnectionKey())
@@ -939,7 +988,9 @@ public partial class MailForm
                     composeSession.EditingServerDraft = new(sender, mailbox, serverId);
             }
             OpenCompose(composeBody);
-            composeStatus.Text = "Opened a draft saved on this computer.";
+            composeStatus.Text = composeSession.DeliveryUncertain
+                ? "Delivery of the previous send is uncertain. Check Sent before retrying; a retry could send a duplicate."
+                : "Opened a draft saved on this computer.";
         }
         catch (OperationCanceledException) when (IsDisposed || Disposing) { }
         catch (Exception error) when (error is Microsoft.Data.Sqlite.SqliteException or System.Text.Json.JsonException or ArgumentException)
@@ -955,16 +1006,23 @@ public partial class MailForm
         }
     }
 
-    private async Task OpenServerDraftAsync()
+    private Task<bool> OpenServerDraftAsync()
     {
-        if (FocusComposeWindow() || composeSession.LoadingDraft || composeSession.OperationPending || showingCachedFolder || SelectedMessage is not { } summary ||
-            SelectedFolder is not { Folder: "Drafts", Account.Mailbox: { } mailbox } folder)
-            return;
+        if (showingCachedFolder || SelectedMessage is not { } summary || SelectedFolder is not { } folder)
+            return Task.FromResult(false);
+        return OpenServerDraftForEditingAsync(folder, summary);
+    }
+
+    private async Task<bool> OpenServerDraftForEditingAsync(FolderEntry folder, MailSummary summary)
+    {
+        if (FocusComposeWindow() || composeSession.LoadingDraft || composeSession.OperationPending ||
+            folder is not { Folder: "Drafts", Account.Mailbox: { } mailbox })
+            return false;
         if (sendingSessions.Any(session => session.EditingServerDraft is { } draft &&
             ReferenceEquals(draft.Mailbox, mailbox) && draft.Id == summary.Id))
         {
             ThemedPopup.Show(this, "This draft is currently being sent.", Text);
-            return;
+            return false;
         }
         composeSession.LoadingDraft = true;
         editDraft.Enabled = false;
@@ -974,18 +1032,21 @@ public partial class MailForm
             var local = await Task.Run(() => ReadDraftEditorState(folder.Account.Id, key, summary.Id), mailboxLifetime.Token);
             var serverDraft = local is null || summary.Attachments
                 ? await mailbox.LoadDraftAsync(summary.Id, mailboxLifetime.Token) : null;
-            if (IsDisposed || SelectedFolder != folder || SelectedMessage?.Id != summary.Id ||
+            if (IsDisposed || !ReferenceEquals(folder.Account.Mailbox, mailbox) ||
                 settingsPage.Visible || composePage.Visible || composeSession.OperationPending)
-                return;
+                return false;
 
             if (local is not null)
                 RestoreDraft(new ComposeDraft(folder.Account, local.To, local.Cc, local.Bcc, local.ReplyTo,
                     local.UsesDefaultReplyTo, local.Subject, local.BodyRtf, local.Signature,
-                    serverDraft?.Files ?? [], HtmlQuote: local.HtmlQuote, Response: local.Response));
+                    serverDraft?.Files ?? [], HtmlQuote: local.HtmlQuote, Response: local.Response,
+                    RequestDelivery: local.RequestDelivery, RequestReadReceipt: local.RequestReadReceipt,
+                    SubmissionId: local.SubmissionId, DeliveryUncertain: local.DeliveryUncertain));
             else
                 RestoreServerDraft(folder.Account, serverDraft!);
-            composeSession.EditingServerDraft = new(folder.Account, mailbox, summary.Id);
+            composeSession.EditingServerDraft = new(folder.Account, mailbox, summary.Id, summary);
             OpenCompose(composeBody);
+            return true;
         }
         catch (OperationCanceledException) { }
         catch (Exception error)
@@ -1000,6 +1061,7 @@ public partial class MailForm
             if (!IsDisposed)
                 editDraft.Enabled = true;
         }
+        return false;
     }
 
     private async Task SaveComposeDraftAsync(bool closeOnLocalFallback = true)
@@ -1041,7 +1103,8 @@ public partial class MailForm
                 quoteResolved = true;
                 saved = await mailbox.SaveDraftAsync(new(sender.Email.Trim(), snapshot.ReplyTo.Trim(),
                     snapshot.To, snapshot.Cc, snapshot.Subject, content.Body, content.Html, content.InlineImages,
-                    Bcc: snapshot.Bcc, Files: snapshot.Files, Thread: snapshot.Response?.Thread), replacing, mailboxLifetime.Token);
+                    Bcc: snapshot.Bcc, Files: snapshot.Files, Thread: snapshot.Response?.Thread,
+                    RequestDelivery: snapshot.RequestDelivery, RequestReadReceipt: snapshot.RequestReadReceipt), replacing, mailboxLifetime.Token);
             }
             catch (OperationCanceledException) when (mailboxLifetime.IsCancellationRequested)
             {
@@ -1076,7 +1139,8 @@ public partial class MailForm
                             CacheOutgoingMessage(target, key, cachedDraft, content);
                         CacheDraftEditorState(sender.Id, key, cachedDraft.Id, new DraftEditorState(snapshot.To, snapshot.Cc, snapshot.Bcc,
                             snapshot.ReplyTo, snapshot.Subject, snapshot.UsesDefaultReplyTo, snapshot.BodyRtf,
-                            snapshot.Signature, snapshot.HtmlQuote, snapshot.Response));
+                            snapshot.Signature, snapshot.HtmlQuote, snapshot.Response, snapshot.RequestDelivery, snapshot.RequestReadReceipt,
+                            snapshot.SubmissionId, snapshot.DeliveryUncertain));
                     });
                     if (IsDisposed)
                         return;
@@ -1157,6 +1221,14 @@ public partial class MailForm
         var editorRow = new RowStyle(SizeType.Absolute, LogicalToDeviceUnits(ComposePaneHeight) + 12);
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        // Keep the heading and address guidance in the same scrolling content as the fields.
+        heading.Margin = addressHelp.Margin = Padding.Empty;
+        fields.RowStyles.Add(new RowStyle(SizeType.Absolute, heading.Height));
+        fields.Controls.Add(heading, 0, fields.RowCount++);
+        fields.SetColumnSpan(heading, 2);
+        fields.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        fields.Controls.Add(addressHelp, 0, fields.RowCount++);
+        fields.SetColumnSpan(addressHelp, 2);
 
         AddFormattingButton("B", "Bold", FontStyle.Bold, () => composeBody.HasFormat(MailBodyEditor.Format.Bold),
             () => composeBody.ToggleFormat(MailBodyEditor.Format.Bold));
@@ -1228,6 +1300,20 @@ public partial class MailForm
             }
         }
 
+        var receiptOptions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true };
+        receiptOptions.Controls.AddRange([requestDelivery, requestReadReceipt]);
+        var receiptHelp = new Label
+        {
+            Text = "Not all email clients or servers support delivery notifications and read receipts.",
+            AutoSize = true, Margin = new Padding(3, 3, 3, 6), MaximumSize = new Size(500, 0)
+        };
+        receiptOptions.SetFlowBreak(requestReadReceipt, true);
+        receiptOptions.Controls.Add(receiptHelp);
+        receiptOptions.SizeChanged += (_, _) => receiptHelp.MaximumSize =
+            new Size(Math.Max(1, receiptOptions.ClientSize.Width - receiptHelp.Margin.Horizontal), 0);
+        hints.SetToolTip(requestDelivery, "Ask the outgoing server for delivery, delay and failure notifications. Requires server support.");
+        hints.SetToolTip(requestReadReceipt, "Ask recipients for a read receipt. They can decline or ignore the request.");
+
         var addressDetailRows = new List<(RowStyle Style, Control Label, Control Field)>();
         var moreRow = new RowStyle(SizeType.AutoSize);
         foreach (var field in new Control[] { composeTo, composeCc, composeFrom, composeBcc, composeReplyTo, composeSubject, composeBody })
@@ -1236,6 +1322,15 @@ public partial class MailForm
             {
                 fields.RowStyles.Add(moreRow);
                 fields.Controls.Add(composeAddressDetails, 1, fields.RowCount++);
+            }
+            if (field == composeSubject)
+            {
+                var receiptRow = new RowStyle(SizeType.AutoSize);
+                var receiptLabel = new Label { Text = "Notifications", AutoSize = true, Margin = new Padding(0, 6, 16, 0) };
+                fields.RowStyles.Add(receiptRow);
+                fields.Controls.Add(receiptLabel, 0, fields.RowCount);
+                fields.Controls.Add(receiptOptions, 1, fields.RowCount++);
+                addressDetailRows.Add((receiptRow, receiptLabel, receiptOptions));
             }
             if (field == composeBody)
             {
@@ -1295,9 +1390,10 @@ public partial class MailForm
                 addressDetailRows.Add((rowStyle, label, fieldFrame));
         }
         composeAddressDetails.CheckedChanged += (_, _) => UpdateAddressDetails();
+        composeFrom.SelectedIndexChanged += (_, _) => UpdateAddressDetails(focus: false);
         UpdateAddressDetails();
 
-        void UpdateAddressDetails()
+        void UpdateAddressDetails(bool focus = true)
         {
             bool expanded = composeAddressDetails.Checked;
             fields.SuspendLayout();
@@ -1306,12 +1402,13 @@ public partial class MailForm
             composeAddressDetails.Visible = !expanded;
             foreach (var (style, label, field) in addressDetailRows)
             {
-                style.SizeType = expanded ? SizeType.AutoSize : SizeType.Absolute;
+                bool visible = expanded && (!field.Contains(composeFrom) || composeFrom.Items.Count > 1);
+                style.SizeType = visible ? SizeType.AutoSize : SizeType.Absolute;
                 style.Height = 0;
-                label.Visible = field.Visible = expanded;
+                label.Visible = field.Visible = visible;
             }
             fields.ResumeLayout();
-            if (expanded)
+            if (expanded && focus)
                 composeBcc.Focus();
         }
 
@@ -1326,10 +1423,12 @@ public partial class MailForm
         formScroll.Controls.Add(fields);
         composePage.Controls.Add(formScroll);
         composePage.Controls.Add(composeStatus);
-        composePage.Controls.Add(addressHelp);
-        composePage.Controls.Add(heading);
         if (database is not null)
+        {
             recipientAutocomplete = new RecipientAutocomplete(composePage, database, composeTo, composeCc, composeBcc);
+            recipientAutocomplete.AddContactHint(composeReplyTo);
+            recipientAutocomplete.AddContactHint(composeFrom);
+        }
 
         FlowLayoutPanel CreateActionRow(bool copy)
         {
@@ -1553,27 +1652,24 @@ public partial class MailForm
         catch (Microsoft.Data.Sqlite.SqliteException) { }
     }
 
-    private async Task RemoveDraftAfterSend(EditingDraft draft)
+    private async Task<bool> RemoveDraftAfterSend(EditingDraft draft, ComposeDraft snapshot)
     {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(mailboxLifetime.Token);
-        timeout.CancelAfter(TimeSpan.FromSeconds(5));
-        CancelBackgroundCache(draft.Account);
-        try
+        if (!ReferenceEquals(draft.Account.Mailbox, draft.Mailbox))
+            return false;
+        var entry = new FolderEntry(draft.Account, "Drafts");
+        var visible = SelectedFolder == entry ? messages.Rows.Cast<DataGridViewRow>()
+            .Select(row => row.Tag).OfType<MailSummary>().FirstOrDefault(mail => mail.Id == draft.Id) : null;
+        var summary = visible ?? draft.Summary;
+        if (summary is null && database is not null)
         {
-            await draft.Mailbox.RemoveDraftAsync(draft.Id, timeout.Token);
-            if (!IsDisposed)
-            {
-                draft.Account.CountsUpdatedAt = default;
-                string key = draft.Account.ConnectionKey();
-                await Task.Run(() => ClearDraftCache(draft.Account.Id, key, draft.Id));
-            }
+            try { summary = database.LoadFolderCache(draft.Account.Id, "Drafts", draft.Account.ConnectionKey())
+                .FirstOrDefault(mail => mail.Id == draft.Id); }
+            catch (Microsoft.Data.Sqlite.SqliteException) { }
         }
-        catch (Exception)
-        {
-            if (!IsDisposed)
-                ThemedPopup.Show(this, "Message sent. The previous draft could not be removed.", Text,
-                    MessageBoxButtons.OK, MessageBoxIcon.Information);
-        }
+        summary ??= new MailSummary(draft.Id, "Drafts", false, false, snapshot.Files.Count > 0,
+            snapshot.Subject, "", DateTime.Now, draft.Account.Email, snapshot.To, snapshot.Cc, snapshot.ReplyTo,
+            BccAddresses: snapshot.Bcc);
+        return await ChangeMessageFolderAsync(entry, [draft.Id], "Trash", deleting: true, sentDraft: summary);
     }
 
     private void CacheRecipientAddresses(Guid account, string key, string to, string cc, string bcc)
@@ -1611,7 +1707,9 @@ public partial class MailForm
 
         try
         {
-            if (!await mailbox.MarkResponseAsync(response, mailboxLifetime.Token) || IsDisposed)
+            bool marked = false;
+            if (!await RunMessageFlagOperationAsync(mailbox, response.MessageId,
+                async () => marked = await mailbox.MarkResponseAsync(response, mailboxLifetime.Token)) || !marked || IsDisposed)
                 return;
 
             if (SelectedFolder == new FolderEntry(account, response.Folder) && ReferenceEquals(account.Mailbox, mailbox))

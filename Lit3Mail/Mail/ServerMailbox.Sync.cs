@@ -26,7 +26,7 @@ internal sealed partial class ServerMailbox
         await state.Gate.WaitAsync(token);
         try
         {
-            using var client = new ImapClient();
+            using var client = CreateImapClient();
             await ConnectAsync(client, incoming, token);
             bool quick = false;
             if (state.ModSeq > 0 && client.Capabilities.HasFlag(ImapCapabilities.QuickResync))
@@ -96,9 +96,9 @@ internal sealed partial class ServerMailbox
                     publishBatch(SelectSyncMessages(merged, limit));
                 var request = new FetchRequest(MessageSummaryItems.UniqueId | MessageSummaryItems.Envelope |
                     MessageSummaryItems.Flags | MessageSummaryItems.InternalDate | MessageSummaryItems.BodyStructure,
-                    [HeaderId.ReplyTo, HeaderId.References]);
+                    MessageProtocolDetails.HeaderNames);
                 var missing = live.OrderByDescending(uid => uid.Id).Take(limit ?? int.MaxValue)
-                    .Where(uid => !merged.ContainsKey(uid)).ToArray();
+                    .Where(uid => !merged.TryGetValue(uid, out var cached) || cached.Contacts is null || cached.Protocols is null).ToArray();
                 var remember = live.OrderByDescending(uid => uid.Id).Take(LocalDatabase.FolderCacheLimit).ToHashSet();
                 if (missing.Length > 0)
                 {

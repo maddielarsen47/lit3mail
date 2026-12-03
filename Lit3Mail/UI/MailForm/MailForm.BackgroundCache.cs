@@ -190,7 +190,8 @@ public partial class MailForm
         var recent = summaries.OrderByDescending(mail => mail.Date).Take(LocalDatabase.FolderCacheLimit).ToArray();
         token.ThrowIfCancellationRequested();
         database.SaveKnownAddresses(account, work.ConnectionKey,
-            recent.SelectMany(mail => new[] { mail.FromAddress, mail.ToAddresses, mail.CcAddresses, mail.ReplyToAddress }));
+            recent.SelectMany(mail => new[] { mail.FromAddress, mail.ToAddresses, mail.CcAddresses, mail.ReplyToAddress }),
+            source: "Email header (unverified)");
 
         var missing = recent
             .Where(mail => !cachedBodies.Contains(mail.Id))

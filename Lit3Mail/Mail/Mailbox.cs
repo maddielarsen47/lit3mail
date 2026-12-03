@@ -33,9 +33,32 @@ internal sealed record MailSummary(Guid Id, string Folder, bool Read, bool Star,
     string Subject, string CorrespondentName, DateTime Date,
     string FromAddress, string ToAddresses, string CcAddresses, string ReplyToAddress,
     bool HasPreviewHeaders = true, string BccAddresses = "", string ExplicitReplyToAddresses = "",
-    bool Replied = false, bool Forwarded = false, bool HasStandaloneImages = false, ReplyHeaders? ReplyThread = null)
+    bool Replied = false, bool Forwarded = false, bool HasStandaloneImages = false, ReplyHeaders? ReplyThread = null, MailContact[]? Contacts = null, MessageProtocolDetails? Protocols = null)
 {
     public string CorrespondentAddresses => GetCorrespondentAddresses();
+
+    internal MailContact[] TooltipContacts(IReadOnlyDictionary<string, MailContact>? known = null)
+    {
+        var headerContacts = new[] { FromAddress, ToAddresses, CcAddresses, BccAddresses, ReplyToAddress }
+            .SelectMany(MailContact.Parse);
+        var messageContacts = (Contacts ?? []).Concat(headerContacts).ToArray();
+        return messageContacts.GroupBy(contact => contact.Address, StringComparer.OrdinalIgnoreCase).Select(group =>
+        {
+            MailContact? contact = null;
+            known?.TryGetValue(group.Key, out contact);
+            return new MailContact(group.Key,
+                group.FirstOrDefault(item => !string.IsNullOrWhiteSpace(item.Name))?.Name ?? contact?.Name ?? "",
+                group.FirstOrDefault(item => !string.IsNullOrWhiteSpace(item.Company))?.Company ?? contact?.Company ?? "");
+        }).ToArray();
+    }
+
+    public string DescribeAddresses(string addresses)
+    {
+        var contacts = TooltipContacts().ToDictionary(contact => contact.Address, StringComparer.OrdinalIgnoreCase);
+        return string.Join("; ", MailContact.Parse(addresses).Select(contact => contacts.GetValueOrDefault(contact.Address) ?? contact));
+    }
+
+    public string ContactToolTip => string.Join(Environment.NewLine, TooltipContacts().AsEnumerable());
 
     public string GetCorrespondentAddresses(string? excludedAddress = null) => string.Join("; ",
         new[] { FromAddress, ToAddresses, CcAddresses }
@@ -94,7 +117,8 @@ internal sealed record MailContent(string Body, string? Html = null,
     }
 }
 internal sealed record OutgoingMail(string From, string ReplyTo, string To, string Cc, string Subject, string Body, string? Html = null,
-    IReadOnlyList<InlineMailImage>? InlineImages = null, string Bcc = "", IReadOnlyList<MailFileAttachment>? Files = null, ReplyHeaders? Thread = null);
+    IReadOnlyList<InlineMailImage>? InlineImages = null, string Bcc = "", IReadOnlyList<MailFileAttachment>? Files = null, ReplyHeaders? Thread = null,
+    bool RequestDelivery = false, bool RequestReadReceipt = false, string? SubmissionId = null, bool RetryUncertain = false);
 internal sealed record FolderCount(int Unread, int Total, string? LabelName = null, bool HasCounts = true);
 internal sealed record SentMailResult(MailSummary? Summary, string? Warning = null);
 internal sealed record DraftSaveResult(MailSummary? Summary, bool Replaced = false, string? Warning = null);

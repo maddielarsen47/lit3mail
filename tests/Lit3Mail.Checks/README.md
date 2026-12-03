@@ -14,3 +14,15 @@ saved-password controls, desktop-shell relaunch and argument preservation, and t
 and rollback. Account windows stay hidden; no real credentials are written and no mail
 servers are contacted. The updater's modal error report is replaced with a thrown error
 inside the test process. UAC and a real installed-version upgrade still require a manual check.
+
+Protocol checks:
+
+```powershell
+dotnet run --project tests/Lit3Mail.Checks -- --protocol-check
+dotnet run --project tests/Lit3Mail.Checks -- --protocol-network-check
+```
+
+The first verifies MIME, SMTP capability checks, DKIM-protected unsubscribe headers, authentication trust,
+receipt deduplication, contact provenance, and persistent uncertain sends. The second uses loopback SMTP/IMAP
+servers and a temporary TLS key (never installed in a trust store) to verify SMTP envelope parameters,
+ambiguous disconnects, external flag/deletion changes, and UIDVALIDITY resets. No real accounts are used.

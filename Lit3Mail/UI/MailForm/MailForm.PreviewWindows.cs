@@ -19,7 +19,7 @@ public partial class MailForm
         nextPreviewLocation = null;
     }
 
-    private void PopOutPreview(MailSummary? message = null, MailContent? fileContent = null)
+    private void PopOutPreview(MailSummary? message = null, MailContent? fileContent = null, byte[]? originalEml = null)
     {
         var mail = message ?? PreviewMessage;
         if (mail is null || backgroundShutdown)
@@ -35,7 +35,11 @@ public partial class MailForm
             mailbox is ServerMailbox server && server.KnowsMessage(mail.Id));
         var window = new PreviewWindow(mail, LoadContent, mailbox, ShouldShowRemoteContent(mail.Id),
             mailboxLifetime.Token, entry is not null && openedEml?.Id != mail.Id,
-            entry?.Folder == "Drafts", RunAction, CloseMoveMenu)
+            entry?.Folder == "Drafts", RunAction, CloseMoveMenu, OpenAttachmentFileAsync,
+            owner => ShowMessageProtocolsAsync(mail, entry?.Account, owner),
+            owner => originalEml is not null || entry is not null && ReferenceEquals(entry.Account.Mailbox, mailbox)
+                ? ExportMessagesAsync(true, entry, mail, owner, originalEml) : Task.CompletedTask,
+            WithTooltipContacts(mail, entry?.Account).ContactToolTip)
         {
             Icon = Icon, Font = Font, BackColor = preview.BackColor, ForeColor = previewSubject.ForeColor
         };
@@ -77,6 +81,14 @@ public partial class MailForm
                         entry, mail, body, source.AllowsImages);
                     return;
                 }
+                if (action == "Edit Draft")
+                {
+                    // Open this preview's captured draft directly. Refreshing the main
+                    // selection first can race with the folder's initial server reload.
+                    if (await OpenServerDraftForEditingAsync(entry, mail) && !source.IsDisposed)
+                        source.Close();
+                    return;
+                }
                 // Existing mail actions use the main selection. Resolve this window's
                 // captured message first, and never fall back to another selected email.
                 bool reload = SelectedFolder != entry || search.TextLength > 0;
@@ -114,7 +126,6 @@ public partial class MailForm
                     return;
                 switch (action)
                 {
-                    case "Edit Draft": await OpenServerDraftAsync(); break;
                     case "Delete": await DeleteSelectedMessages(); break;
                     case "Move":
                         var menu = new ContextMenuStrip();
@@ -193,13 +204,18 @@ public partial class MailForm
         private MailContent? content;
         public MailContent? Content => content;
         public bool AllowsImages => showImages;
+        private readonly Func<Task> saveEmail;
         private bool showImages;
         private int displayAttempt;
 
         public PreviewWindow(MailSummary mail, Func<CancellationToken, Task<MailContent>> load,
             IMailbox? mailbox, bool allowImages, CancellationToken token, bool serverMessage,
-            bool draft, Func<string, PreviewWindow, Task> runAction, Action dismissMoveMenu)
+            bool draft, Func<string, PreviewWindow, Task> runAction, Action dismissMoveMenu,
+            Func<string, Task> openAttachmentFile, Func<IWin32Window, Task> showProtocols,
+            Func<IWin32Window, Task> exportEmail, string contactToolTip)
         {
+            saveEmail = () => exportEmail(this);
+            html.SaveEmailRequested += async (_, _) => await saveEmail();
             lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
             loadToken = lifetime.Token;
             html.PreviewPointerPressed += (_, _) => dismissMoveMenu();
@@ -225,6 +241,8 @@ public partial class MailForm
                 Dock = DockStyle.Top, Multiline = true, ReadOnly = true,
                 BorderStyle = BorderStyle.None, AutoSize = false, TabStop = false
             };
+            details.SetContactToolTip(contactToolTip);
+            var protocolDetails = new Button { Text = "Details...", AutoSize = true };
             foreach (string name in new[] { "Edit Draft", "Reply", "Reply All", "Forward", "Move", "Delete" })
             {
                 var button = name == "Move" ? MoveButton : new Button
@@ -236,6 +254,8 @@ public partial class MailForm
                 button.Visible = name != "Edit Draft" || draft;
                 button.Click += async (_, _) =>
                 {
+                    // Disabling a focused button otherwise tabs into an HTML hyperlink.
+                    subject.Focus();
                     foreach (Button action in actions.Controls.OfType<Button>())
                         action.Enabled = false;
                     try { await runAction(name, this); }
@@ -248,6 +268,8 @@ public partial class MailForm
                 };
                 actions.Controls.Add(button);
             }
+            protocolDetails.Click += async (_, _) => await showProtocols(this);
+            actions.Controls.Add(protocolDetails);
             actions.Controls.Add(images);
             files.Controls.Add(attachments);
             files.Controls.Add(open);
@@ -285,6 +307,8 @@ public partial class MailForm
             var copy = menu.Items.Add("Copy", null, (_, _) => body.Copy());
             menu.Opening += (_, _) => copy.Enabled = body.SelectionLength > 0;
             menu.Items.Add("Find...", null, (_, _) => body.ShowFind());
+            menu.Items.Add(new ToolStripMenuItem("Export mail...", null, async (_, _) => await saveEmail())
+                { ShortcutKeyDisplayString = "Ctrl+S" });
             body.ContextMenuStrip = menu;
             void LayoutHeaders()
             {
@@ -344,7 +368,7 @@ public partial class MailForm
                 finally { if (!IsDisposed) open.Enabled = save.Enabled = saveAll.Enabled = true; }
             };
 
-            bool CanUseAction(Button button) => button == images || serverMessage &&
+            bool CanUseAction(Button button) => button == images || button == protocolDetails || serverMessage &&
                 (button.Tag is "Reply" or "Reply All" or "Forward" || mailbox is not null);
 
             async Task LoadAttachmentsAsync()
@@ -420,7 +444,7 @@ public partial class MailForm
                         path, launch, loadToken);
                     if (launch && !IsDisposed)
                     {
-                        using var process = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path) { UseShellExecute = true });
+                        await openAttachmentFile(path);
                         openedFiles.Add(path);
                     }
                 }
@@ -452,6 +476,11 @@ public partial class MailForm
 
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
+            if (keyData == (Keys.Control | Keys.S))
+            {
+                _ = saveEmail();
+                return true;
+            }
             if (keyData == (Keys.Control | Keys.F))
             {
                 if (html.Visible)

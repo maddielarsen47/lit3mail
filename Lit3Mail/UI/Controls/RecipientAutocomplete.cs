@@ -6,20 +6,33 @@ internal sealed class RecipientAutocomplete
     private readonly LocalDatabase database;
     private readonly ListBox suggestions = new()
     {
-        Visible = false, TabStop = false, IntegralHeight = false, AccessibleName = "Email address suggestions"
+        Visible = false, TabStop = false, IntegralHeight = false, HorizontalScrollbar = true, AccessibleName = "Email address suggestions"
     };
     private TextBox? activeField;
     private (Guid Id, string Key)? account;
     private CancellationTokenSource? lookup;
     private bool accepting;
+    private readonly ToolTip contactHints = new() { AutoPopDelay = 15000 };
 
     public RecipientAutocomplete(Control host, LocalDatabase database, params TextBox[] fields)
     {
         this.host = host;
         this.database = database;
         host.Controls.Add(suggestions);
-        host.Disposed += (_, _) => lookup?.Cancel();
+        host.Disposed += (_, _) => { lookup?.Cancel(); contactHints.Dispose(); };
         host.VisibleChanged += (_, _) => { if (!host.Visible) HideSuggestions(); };
+        suggestions.SelectedIndexChanged += (_, _) => contactHints.SetToolTip(suggestions,
+            (suggestions.SelectedItem as MailContact)?.Hint);
+        suggestions.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Modifiers == Keys.None && e.KeyCode is Keys.Tab or Keys.Enter or Keys.Up or Keys.Down or Keys.Escape)
+                e.IsInputKey = true;
+        };
+        suggestions.KeyDown += (_, e) =>
+        {
+            if (activeField is { } field)
+                HandleKey(field, e);
+        };
         suggestions.MouseDown += (_, e) =>
         {
             int index = suggestions.IndexFromPoint(e.Location);
@@ -29,6 +42,7 @@ internal sealed class RecipientAutocomplete
 
         foreach (var field in fields)
         {
+            AddContactHint(field);
             field.GotFocus += (_, _) => _ = UpdateAsync(field);
             field.TextChanged += (_, _) => _ = UpdateAsync(field);
             field.MouseClick += (_, _) => _ = UpdateAsync(field);
@@ -44,6 +58,12 @@ internal sealed class RecipientAutocomplete
                     e.IsInputKey = true;
             };
             field.KeyDown += (_, e) => HandleKey(field, e);
+            field.KeyPress += (_, e) =>
+            {
+                // Delimiters end the lookup without accepting a highlighted suggestion.
+                if (e.KeyChar is ',' or ';')
+                    HideSuggestions();
+            };
             field.Leave += (_, _) =>
             {
                 host.PostIfHandleAvailable(() =>
@@ -83,23 +103,23 @@ internal sealed class RecipientAutocomplete
         try
         {
             await Task.Delay(100, pending.Token);
-            var matches = await Task.Run(() => database.FindKnownAddresses(context.Id, context.Key, token.Prefix), pending.Token);
+            var matches = await Task.Run(() => database.FindKnownContacts(context.Id, context.Key, token.Prefix), pending.Token);
             if (pending.IsCancellationRequested || host.IsDisposed || !field.Focused ||
                 ReadToken(field.Text, field.SelectionStart) != token)
                 return;
 
             var otherAddresses = RecipientSeparators.Split(field.Text.Remove(token.Start, token.End - token.Start))
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
-            var options = matches.Where(address => !otherAddresses.Contains(address)).Take(8).ToArray();
+            var options = matches.Where(contact => !otherAddresses.Contains(contact.Address)).ToArray();
             if (options.Length == 0)
                 return;
 
             suggestions.Items.Clear();
-            suggestions.Items.AddRange(options);
+            suggestions.Items.AddRange(options.Cast<object>().ToArray());
             suggestions.SelectedIndex = 0;
             var position = host.PointToClient(field.PointToScreen(new Point(0, field.Height + 2)));
             suggestions.Bounds = new Rectangle(position.X, position.Y, field.Width,
-                options.Length * suggestions.ItemHeight + 4);
+                Math.Min(8, options.Length) * suggestions.ItemHeight + 4);
             suggestions.BringToFront();
             suggestions.Show();
         }
@@ -112,13 +132,42 @@ internal sealed class RecipientAutocomplete
         }
     }
 
+    public void AddContactHint(Control field)
+    {
+        field.MouseEnter += async (_, _) => await UpdateContactHintAsync(field);
+        field.TextChanged += (_, _) => contactHints.SetToolTip(field, null);
+    }
+
+    private async Task UpdateContactHintAsync(Control field)
+    {
+        if (account is not { } context || host.IsDisposed) return;
+        string text = field.Text;
+        try
+        {
+            var contacts = await Task.Run(() => MailContact.Parse(text).Select(contact =>
+                database.FindKnownContacts(context.Id, context.Key, contact.Address)
+                    .FirstOrDefault(known => known.Address.Equals(contact.Address, StringComparison.OrdinalIgnoreCase)) ?? contact).ToArray());
+            if (!host.IsDisposed && !field.IsDisposed && field.Text == text && account == context)
+                contactHints.SetToolTip(field, string.Join(Environment.NewLine, contacts.Select(contact => contact.Hint)));
+        }
+        catch (Microsoft.Data.Sqlite.SqliteException) { }
+        catch (ObjectDisposedException) when (host.IsDisposed) { }
+    }
+
     private void HandleKey(TextBox field, KeyEventArgs e)
     {
         if (field != activeField)
             return;
         if (e.KeyCode == Keys.Escape && (suggestions.Visible || lookup is not null))
         {
+            bool focusAddress = suggestions.ContainsFocus;
             HideSuggestions();
+            if (focusAddress)
+            {
+                accepting = true; // Restoring focus must not restart the lookup dismissed with Escape.
+                try { field.Focus(); }
+                finally { accepting = false; }
+            }
             e.SuppressKeyPress = true;
             return;
         }
@@ -144,10 +193,10 @@ internal sealed class RecipientAutocomplete
 
     private void Accept(int index)
     {
-        if (activeField is not { } field || index < 0 || suggestions.Items[index] is not string address)
+        if (activeField is not { } field || index < 0 || suggestions.Items[index] is not MailContact contact)
             return;
 
-        var completion = CompleteAddress(field.Text, field.SelectionStart, address);
+        var completion = CompleteAddress(field.Text, field.SelectionStart, contact.Address);
         accepting = true;
         try
         {
@@ -184,7 +233,8 @@ internal sealed class RecipientAutocomplete
             }
             start = separator + 1;
         }
-        return (start, end, text[start..caret].Trim());
+        // Keep spaces within and after a name or company as part of the lookup.
+        return (start, end, text[start..caret].TrimStart());
     }
 
     internal static (string Text, int Caret) CompleteAddress(string text, int caret, string address)

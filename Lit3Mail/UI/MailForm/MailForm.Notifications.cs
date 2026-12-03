@@ -242,6 +242,8 @@ public partial class MailForm
         if (account?.Mailbox is not { } mailbox || messageId is not { } id)
             return;
         var destination = new FolderEntry(account, folder);
+        if (pendingMoves.TryGetValue((destination, mailbox), out var moving) && moving.Contains(id))
+            return;
         var token = mailboxLifetime.Token;
         string key = account.ConnectionKey();
         try
@@ -257,7 +259,9 @@ public partial class MailForm
                 return;
             }
             CancelBackgroundCache(account);
-            await mailbox.UpdateFlagsAsync(folder, id, true, null, token);
+            if (!await RunMessageFlagOperationAsync(mailbox, id,
+                () => mailbox.UpdateFlagsAsync(folder, id, true, null, token)))
+                return;
             if (!IsDisposed && ReferenceEquals(account.Mailbox, mailbox))
                 MarkNotifiedMessageRead(account, key, folder, id);
             if (database is { } store)

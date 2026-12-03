@@ -18,7 +18,8 @@ internal sealed record AccountSettings(
 
 internal sealed record DraftEditorState(string To, string Cc, string Bcc, string ReplyTo, string Subject,
     bool UsesDefaultReplyTo, string BodyRtf, ComposeSignatureRange Signature, ComposeHtmlQuote? HtmlQuote = null,
-    ResponseOrigin? Response = null);
+    ResponseOrigin? Response = null, bool RequestDelivery = false, bool RequestReadReceipt = false,
+    string? SubmissionId = null, bool DeliveryUncertain = false);
 
 internal sealed record LocalDraft(Guid? SenderId, DraftEditorState Editor, MailFileAttachment[] Files,
     Guid? ServerDraftId, string? ServerConnectionKey);
@@ -29,7 +30,7 @@ internal sealed record LocalDraftEntry(Guid Id, string Subject, string Sender, D
         $"{(string.IsNullOrWhiteSpace(Subject) ? "(No subject)" : Subject)} · {Sender} · {Updated.LocalDateTime:g}";
 }
 
-internal sealed class LocalDatabase(string path) : IDisposable
+internal sealed partial class LocalDatabase(string path) : IDisposable
 {
     private readonly object leaseGate = new();
     private FileStream? lease;
@@ -71,13 +72,13 @@ internal sealed class LocalDatabase(string path) : IDisposable
     internal const int FolderCacheLimit = 1000;
     private const int MaxCachedBodyPartBytes = 4 * 1024 * 1024;
     private const int MaxOpenedPreviewCacheBytes = 128 * 1024 * 1024;
-    private const int SchemaVersion = 21;
+    private const int SchemaVersion = 24;
 
     private sealed record CachedMessage(Guid Id, bool Read, bool Star, bool Attachments,
         string Subject, string Correspondents, DateTime Date,
         string? From = null, string? To = null, string? Cc = null, string? Bcc = null,
         string? ReplyTarget = null, string? ExplicitReplyTo = null, bool Replied = false, bool Forwarded = false,
-        bool HasStandaloneImages = false, ReplyHeaders? ReplyThread = null)
+        bool HasStandaloneImages = false, ReplyHeaders? ReplyThread = null, MailContact[]? Contacts = null, MessageProtocolDetails? Protocols = null)
     {
         public static CachedMessage FromSummary(MailSummary summary) =>
             new(summary.Id, summary.Read, summary.Star, summary.Attachments,
@@ -88,19 +89,19 @@ internal sealed class LocalDatabase(string path) : IDisposable
                 summary.HasPreviewHeaders ? summary.BccAddresses : null,
                 summary.HasPreviewHeaders ? summary.ReplyToAddress : null,
                 summary.HasPreviewHeaders ? summary.ExplicitReplyToAddresses : null, summary.Replied, summary.Forwarded,
-                summary.HasStandaloneImages, summary.ReplyThread);
+                summary.HasStandaloneImages, summary.ReplyThread, summary.Contacts, summary.Protocols);
 
         public MailSummary ToSummary(string folder)
         {
             if (From is not null && To is not null && Cc is not null)
                 return new(Id, folder, Read, Star, Attachments, Subject, "", Date, From, To, Cc, ReplyTarget ?? From,
                     BccAddresses: Bcc ?? "", ExplicitReplyToAddresses: ExplicitReplyTo ?? "",
-                    Replied: Replied, Forwarded: Forwarded, HasStandaloneImages: HasStandaloneImages, ReplyThread: ReplyThread);
+                    Replied: Replied, Forwarded: Forwarded, HasStandaloneImages: HasStandaloneImages, ReplyThread: ReplyThread, Contacts: Contacts, Protocols: Protocols);
 
             bool outgoing = folder is "Sent" or "Drafts";
             return new(Id, folder, Read, Star, Attachments, Subject, "", Date,
                 outgoing ? "" : Correspondents, outgoing ? Correspondents : "", "", "", HasPreviewHeaders: false,
-                Replied: Replied, Forwarded: Forwarded, HasStandaloneImages: HasStandaloneImages, ReplyThread: ReplyThread);
+                Replied: Replied, Forwarded: Forwarded, HasStandaloneImages: HasStandaloneImages, ReplyThread: ReplyThread, Contacts: Contacts, Protocols: Protocols);
         }
     }
 
@@ -512,6 +513,44 @@ internal sealed class LocalDatabase(string path) : IDisposable
             command.ExecuteNonQuery();
         }
 
+        if (version < 22)
+        {
+            command.CommandText = """
+                ALTER TABLE known_addresses ADD COLUMN name TEXT NOT NULL DEFAULT '';
+                ALTER TABLE known_addresses ADD COLUMN company TEXT NOT NULL DEFAULT '';
+                PRAGMA user_version = 22;
+                """;
+            command.ExecuteNonQuery();
+        }
+
+        if (version < 23)
+        {
+            command.CommandText = """
+                ALTER TABLE known_addresses ADD COLUMN name_source TEXT NOT NULL DEFAULT 'Previously saved contact (source unverified)';
+                ALTER TABLE known_addresses ADD COLUMN company_source TEXT NOT NULL DEFAULT 'Previously saved contact (source unverified)';
+                CREATE TABLE protocol_settings (
+                    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                    connection_key TEXT NOT NULL, trusted_authserv TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (account_id, connection_key));
+                CREATE TABLE protocol_actions (
+                    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                    connection_key TEXT NOT NULL, message_id TEXT NOT NULL, action TEXT NOT NULL,
+                    state TEXT NOT NULL, PRIMARY KEY (account_id, connection_key, message_id, action));
+                PRAGMA user_version = 23;
+                """;
+            command.ExecuteNonQuery();
+        }
+
+        if (version < 24)
+        {
+            command.CommandText = """
+                ALTER TABLE known_addresses ADD COLUMN name_seen INTEGER NOT NULL DEFAULT 0;
+                ALTER TABLE known_addresses ADD COLUMN company_seen INTEGER NOT NULL DEFAULT 0;
+                PRAGMA user_version = 24;
+                """;
+            command.ExecuteNonQuery();
+        }
+
         command.CommandText = """
             SELECT id, name, email, reply_to, organisation, signature,
                    incoming_host, incoming_port, incoming_user, incoming_starttls,
@@ -735,61 +774,76 @@ internal sealed class LocalDatabase(string path) : IDisposable
 
     }
 
-    public void SaveKnownAddresses(Guid account, string connectionKey, IEnumerable<string> addressLists)
-    {
-        var addresses = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (string list in addressLists)
-        {
-            foreach (string part in list.Split(';', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
-            {
-                if (!MimeKit.InternetAddressList.TryParse(part, out var parsed))
-                    continue;
-                foreach (var address in parsed.Mailboxes)
-                    if (address.Address.Contains('@'))
-                        addresses.Add(address.Address);
-            }
-        }
-        if (addresses.Count == 0)
-            return;
+    public void SaveKnownAddresses(Guid account, string connectionKey, IEnumerable<string> addressLists,
+        string source = "Address entry") =>
+        SaveKnownContacts(account, connectionKey, addressLists.SelectMany(MailContact.Parse).Select(contact => contact with { Source = source }));
 
+    public void SaveKnownContacts(Guid account, string connectionKey, IEnumerable<MailContact> contacts,
+        bool preserveExisting = false)
+    {
         using var connection = Open();
         using var transaction = connection.BeginTransaction();
         using var command = connection.CreateCommand();
         command.Transaction = transaction;
         command.CommandText = """
-            INSERT OR IGNORE INTO known_addresses (account_id, connection_key, address)
-            VALUES ($account, $connection, $address)
+            INSERT INTO known_addresses (account_id, connection_key, address, name, company, name_source, company_source, name_seen, company_seen)
+            VALUES ($account, $connection, $address, $name, $company, $source, $source, $observed, $observed)
+            ON CONFLICT(account_id, connection_key, address) DO UPDATE SET
+                name = CASE WHEN excluded.name <> '' AND (NOT $preserve OR known_addresses.name = '') AND (known_addresses.name = '' OR excluded.name_seen >= known_addresses.name_seen) THEN excluded.name ELSE known_addresses.name END,
+                company = CASE WHEN excluded.company <> '' AND (NOT $preserve OR known_addresses.company = '') AND (known_addresses.company = '' OR excluded.company_seen >= known_addresses.company_seen) THEN excluded.company ELSE known_addresses.company END,
+                name_source = CASE WHEN excluded.name <> '' AND (NOT $preserve OR known_addresses.name = '') AND (known_addresses.name = '' OR excluded.name_seen >= known_addresses.name_seen) THEN excluded.name_source ELSE known_addresses.name_source END,
+                company_source = CASE WHEN excluded.company <> '' AND (NOT $preserve OR known_addresses.company = '') AND (known_addresses.company = '' OR excluded.company_seen >= known_addresses.company_seen) THEN excluded.company_source ELSE known_addresses.company_source END,
+                name_seen = CASE WHEN excluded.name <> '' AND (NOT $preserve OR known_addresses.name = '') AND (known_addresses.name = '' OR excluded.name_seen >= known_addresses.name_seen) THEN excluded.name_seen ELSE known_addresses.name_seen END,
+                company_seen = CASE WHEN excluded.company <> '' AND (NOT $preserve OR known_addresses.company = '') AND (known_addresses.company = '' OR excluded.company_seen >= known_addresses.company_seen) THEN excluded.company_seen ELSE known_addresses.company_seen END
             """;
         command.Parameters.AddWithValue("$account", account.ToString());
         command.Parameters.AddWithValue("$connection", connectionKey);
-        var parameter = command.Parameters.AddWithValue("$address", "");
+        var address = command.Parameters.AddWithValue("$address", "");
+        var name = command.Parameters.AddWithValue("$name", "");
+        var company = command.Parameters.AddWithValue("$company", "");
+        var source = command.Parameters.AddWithValue("$source", "");
+        var observed = command.Parameters.AddWithValue("$observed", 0L);
+        // Retain overwrite protection for a future manually maintained contact book.
+        command.Parameters.AddWithValue("$preserve", preserveExisting);
         command.Prepare();
-        foreach (string address in addresses)
+        foreach (var contact in contacts.Where(contact => contact.Address.Contains('@')))
         {
-            parameter.Value = address;
+            address.Value = contact.Address;
+            name.Value = contact.Name.Trim();
+            company.Value = contact.Company.Trim();
+            source.Value = contact.Source;
+            observed.Value = contact.ObservedAt > 0 ? Math.Min(contact.ObservedAt, DateTimeOffset.UtcNow.UtcTicks) : DateTimeOffset.UtcNow.UtcTicks;
             command.ExecuteNonQuery();
         }
         transaction.Commit();
     }
 
-    public IReadOnlyList<string> FindKnownAddresses(Guid account, string connectionKey, string prefix)
+    public IReadOnlyList<string> FindKnownAddresses(Guid account, string connectionKey, string prefix) =>
+        FindKnownContacts(account, connectionKey, prefix).Select(contact => contact.Address).ToArray();
+
+    public IReadOnlyList<MailContact> FindKnownContacts(Guid account, string connectionKey, string text)
     {
         using var connection = Open();
+        connection.CreateFunction<string, string, bool>("contact_contains", (value, query) => value.Contains(query, StringComparison.OrdinalIgnoreCase));
+        connection.CreateFunction<string, string, bool>("contact_starts", (value, query) => value.StartsWith(query, StringComparison.OrdinalIgnoreCase));
         using var command = connection.CreateCommand();
         command.CommandTimeout = 1;
         command.CommandText = """
-            SELECT address FROM known_addresses
-            WHERE account_id = $account AND connection_key = $connection AND address LIKE $prefix ESCAPE '\'
-            ORDER BY address COLLATE NOCASE LIMIT 30
+            SELECT address, name, company, name_source, company_source FROM known_addresses
+            WHERE account_id = $account AND connection_key = $connection AND
+                (contact_contains(address, $text) OR contact_contains(name, $text) OR contact_contains(company, $text))
+            ORDER BY CASE WHEN contact_starts(address, $text) OR contact_starts(name, $text) THEN 0 ELSE 1 END,
+                address COLLATE NOCASE
             """;
         command.Parameters.AddWithValue("$account", account.ToString());
         command.Parameters.AddWithValue("$connection", connectionKey);
-        command.Parameters.AddWithValue("$prefix", prefix.Replace("\\", "\\\\").Replace("%", "\\%").Replace("_", "\\_") + "%");
+        command.Parameters.AddWithValue("$text", text);
         using var reader = command.ExecuteReader();
-        var addresses = new List<string>();
+        var contacts = new List<MailContact>();
         while (reader.Read())
-            addresses.Add(reader.GetString(0));
-        return addresses;
+            contacts.Add(new(reader.GetString(0), reader.GetString(1), reader.GetString(2),
+                "Name: " + reader.GetString(3) + "; company: " + reader.GetString(4)));
+        return contacts;
     }
 
     public string? GetFolderCacheRevision(Guid account, string folder)
@@ -899,6 +953,11 @@ internal sealed class LocalDatabase(string path) : IDisposable
             command.ExecuteNonQuery();
         }
         transaction.Commit();
+        if (saved)
+            SaveKnownContacts(account, connectionKey, summaries.OrderBy(summary => summary.Date).SelectMany(summary =>
+                (summary.Contacts ?? new[] { summary.FromAddress, summary.ToAddresses, summary.CcAddresses, summary.BccAddresses, summary.ReplyToAddress }
+                    .SelectMany(MailContact.Parse).ToArray()).Select(contact => contact.ObservedAt > 0 ? contact : contact with {
+                        ObservedAt = Math.Max(1, Math.Min(summary.Date.ToUniversalTime().Ticks, DateTime.UtcNow.Ticks)) })));
         return saved;
     }
 

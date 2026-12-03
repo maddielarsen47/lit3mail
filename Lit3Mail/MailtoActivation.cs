@@ -4,7 +4,7 @@ using System.Text;
 
 namespace Lit3Mail;
 
-// Forward email links to the running app instead of opening its locked database again.
+// Forward email links and EML files to the running app before opening its database.
 internal sealed class MailtoActivation : IDisposable
 {
     private static string PipeName => "Lit3Mail-mailto-" + WindowsIdentity.GetCurrent().User!.Value;
@@ -67,7 +67,11 @@ internal sealed class MailtoActivation : IDisposable
                 byte[] data = new byte[length];
                 await pipe.ReadExactlyAsync(data, request.Token);
                 string link = Encoding.UTF8.GetString(data);
-                MailtoRequest.Parse(link);
+                if (link.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase))
+                    MailtoRequest.Parse(link);
+                else if (!Path.IsPathFullyQualified(link) ||
+                    !string.Equals(Path.GetExtension(link), ".eml", StringComparison.OrdinalIgnoreCase))
+                    throw new FormatException("Invalid email file path.");
                 receive(link);
                 await pipe.WriteAsync(new byte[] { 1 }, request.Token);
                 await pipe.FlushAsync(request.Token);

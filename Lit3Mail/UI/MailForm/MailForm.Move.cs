@@ -274,22 +274,27 @@ public partial class MailForm
         await ChangeMessageFolderAsync(entry, ids, folder == "Trash" ? null : "Trash", deleting: true);
     }
 
-    private async Task ChangeMessageFolderAsync(FolderEntry entry, HashSet<Guid> ids, string? destination, bool deleting)
+    private async Task<bool> ChangeMessageFolderAsync(FolderEntry entry, HashSet<Guid> ids, string? destination, bool deleting,
+        MailSummary? sentDraft = null)
     {
-        if (markingFolderRead || SelectedFolder != entry || ids.Count == 0 ||
+        // Automatic sent-draft cleanup also runs when another folder is open.
+        while (sentDraft is not null && markingFolderRead && !mailboxLifetime.IsCancellationRequested)
+            await Task.Delay(25);
+        if (IsDisposed || mailboxLifetime.IsCancellationRequested ||
+            (sentDraft is null && (markingFolderRead || SelectedFolder != entry)) || ids.Count == 0 ||
             entry is not { Account.Mailbox: { } mailbox, Folder: { } folder } ||
             (!deleting && (destination is null || !CanMoveTo(entry, new FolderEntry(entry.Account, destination)))))
-            return;
+            return false;
 
         var moveKey = (entry, mailbox);
         pendingMoves.TryGetValue(moveKey, out var pendingIds);
         var rows = messages.Rows.Cast<DataGridViewRow>()
-            .Where(row => row.Tag is MailSummary mail && ids.Contains(mail.Id) && pendingIds?.Contains(mail.Id) != true)
+            .Where(row => SelectedFolder == entry && row.Tag is MailSummary mail && ids.Contains(mail.Id) && pendingIds?.Contains(mail.Id) != true)
             .ToArray();
-        if (rows.Length == 0)
-            return;
+        if (rows.Length == 0 && (sentDraft is null || pendingIds?.Contains(sentDraft.Id) == true))
+            return false;
 
-        var removedRows = rows.Select(row => (MailSummary)row.Tag!).ToArray();
+        var removedRows = rows.Length > 0 ? rows.Select(row => (MailSummary)row.Tag!).ToArray() : [sentDraft!];
         ids = removedRows.Select(mail => mail.Id).ToHashSet();
         var previousSelection = rows.Where(row => row.Selected).Select(row => ((MailSummary)row.Tag!).Id).ToHashSet();
         string originalQuery = search.Text;
@@ -297,37 +302,59 @@ public partial class MailForm
         if (pendingIds is null)
             pendingMoves.Add(moveKey, pendingIds = []);
         pendingIds.UnionWith(ids);
+        // Capture updates before waiting on another move; their confirmed baselines
+        // are still needed if they finish (or fail) while this move is queued.
+        var pendingFlags = flagUpdates.Where(pair => ReferenceEquals(pair.Key.Mailbox, mailbox) && ids.Contains(pair.Key.Id))
+            .ToArray();
+        var precedingFlagOperations = pendingFlagOperations
+            .Where(pair => ReferenceEquals(pair.Key.Mailbox, mailbox) && ids.Contains(pair.Key.Id))
+            .Select(pair => pair.Value).ToArray();
         var previousChange = messageFolderChange;
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         messageFolderChange = completion.Task;
         bool confirmed = false;
         bool pendingCleared = false;
+        bool draftReadChanged = false;
         try
         {
             RemoveVisibleRows(rows);
-            _ = ShowPreview();
+            if (SelectedFolder == entry)
+                _ = ShowPreview();
             await previousChange;
             await exportCompletion;
             if (IsDisposed || mailboxLifetime.IsCancellationRequested || !ReferenceEquals(entry.Account.Mailbox, mailbox))
-                return;
+                return confirmed;
 
             CancelBackgroundCache(entry.Account);
             var countsBeforeMove = entry.Account.Counts;
             string action = destination is null ? "Deleting" : "Moving";
             ShowMoveStatus($"{action} {ids.Count:N0} {(ids.Count == 1 ? "message" : "messages")}...", inProgress: true);
-            var pendingFlags = flagUpdates.Where(pair => ReferenceEquals(pair.Key.Mailbox, mailbox) && ids.Contains(pair.Key.Id))
-                .Select(pair => pair.Value.Save).ToArray();
-            try { await Task.WhenAll(pendingFlags); }
+            await Task.WhenAll(precedingFlagOperations);
+            try { await Task.WhenAll(pendingFlags.Select(pair => pair.Value.Save)); }
             catch (Exception) { } // The flag update reports its own failure.
+            // Use confirmed flags for move counts and rollback, including failed checkbox changes.
+            foreach (var flag in pendingFlags)
+                for (int index = 0; index < removedRows.Length; index++)
+                    if (removedRows[index].Id == flag.Key.Id)
+                        removedRows[index] = flag.Key.ReadFlag
+                            ? removedRows[index] with { Read = flag.Value.Baseline.ConfirmedValue }
+                            : removedRows[index] with { Star = flag.Value.Baseline.ConfirmedValue };
             if (IsDisposed || mailboxLifetime.IsCancellationRequested || !ReferenceEquals(entry.Account.Mailbox, mailbox))
-                return;
+                return confirmed;
 
+            if (sentDraft is not null)
+            {
+                await mailbox.UpdateFlagsAsync(folder, sentDraft.Id, true, null, mailboxLifetime.Token);
+                draftReadChanged = !removedRows[0].Read;
+            }
             var move = deleting
                 ? await mailbox.DeleteAsync(folder, ids, mailboxLifetime.Token)
                 : await mailbox.MoveAsync(folder, destination!, ids, mailboxLifetime.Token);
             confirmed = true;
+            if (sentDraft is not null)
+                move = move with { MarkedRead = true };
             if (IsDisposed)
-                return;
+                return confirmed;
 
             if (ReferenceEquals(entry.Account.Mailbox, mailbox) &&
                 ReferenceEquals(entry.Account.Counts, countsBeforeMove) && removedRows.Length == ids.Count)
@@ -371,9 +398,9 @@ public partial class MailForm
             }
 
             if (IsDisposed)
-                return;
+                return confirmed;
             if (!ReferenceEquals(entry.Account.Mailbox, mailbox))
-                return;
+                return confirmed;
 
             if (SelectedFolder == entry && folderLoad is { } currentLoad &&
                 !ReferenceEquals(currentLoad, interruptedLoad))
@@ -398,7 +425,7 @@ public partial class MailForm
                         RenderFolder(existing.Concat(movedMessages).DistinctBy(mail => mail.Id).ToArray(), SelectedMessage);
                     }
                     _ = ShowFolder(SelectedMessage, refreshCounts: true, backgroundRefresh: true);
-                    return;
+                    return confirmed;
                 }
             }
 
@@ -407,7 +434,10 @@ public partial class MailForm
             else
                 _ = RefreshFolderCounts(entry.Account, mailbox, true, mailboxLifetime.Token);
         }
-        catch (OperationCanceledException) when (mailboxLifetime.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (mailboxLifetime.IsCancellationRequested)
+        {
+            if (!confirmed) await RestoreDraftReadAsync();
+        }
         catch (Exception error) when (confirmed)
         {
             // A cache/UI refresh failure must not turn a confirmed server move into a deletion error.
@@ -423,6 +453,7 @@ public partial class MailForm
         }
         catch (Exception error) when (!confirmed)
         {
+            await RestoreDraftReadAsync();
             ClearPendingIds();
             if (!IsDisposed && !backgroundShutdown)
             {
@@ -454,9 +485,12 @@ public partial class MailForm
                     _ = ShowPreview();
                 }
                 ShowMoveStatus(deleting ? "Delete could not be confirmed." : "Move could not be confirmed.");
-                ThemedPopup.Show(this, error is InvalidOperationException ? error.Message :
-                    MailOperationError(error, deleting ? "Could not delete the selected messages." : "Could not move the selected messages."), Text);
-                if (sourceIsOpen && SelectedFolder == entry && ReferenceEquals(entry.Account.Mailbox, mailbox))
+                if (sentDraft is not null)
+                    ShowComposeOperationStatus("Message sent. The draft could not be moved to Trash and has been restored in Drafts.", persistent: true);
+                else
+                    ThemedPopup.Show(this, error is InvalidOperationException ? error.Message :
+                        MailOperationError(error, deleting ? "Could not delete the selected messages." : "Could not move the selected messages."), Text);
+                if (sentDraft is null && sourceIsOpen && SelectedFolder == entry && ReferenceEquals(entry.Account.Mailbox, mailbox))
                     _ = ShowFolder(SelectedMessage, refreshCounts: true, backgroundRefresh: true);
             }
         }
@@ -464,6 +498,22 @@ public partial class MailForm
         {
             ClearPendingIds();
             completion.TrySetResult();
+        }
+
+        return confirmed;
+
+        async Task RestoreDraftReadAsync()
+        {
+            if (!draftReadChanged) return;
+            try
+            {
+                using var rollback = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                await mailbox.UpdateFlagsAsync(folder, sentDraft!.Id, false, null, rollback.Token);
+            }
+            catch (Exception rollbackError)
+            {
+                System.Diagnostics.Debug.WriteLine($"Could not restore the draft read flag ({rollbackError.GetType().Name}).");
+            }
         }
 
         void ClearPendingIds()

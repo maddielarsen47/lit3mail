@@ -100,22 +100,66 @@ public partial class MailForm
         }
     }
 
+    private Task manualCheckQueue = Task.CompletedTask;
+    private Task manualRemainingStage = Task.CompletedTask;
+
+    private Task RequestMailCheckAsync()
+    {
+        if (backgroundShutdown || IsDisposed || Disposing) return Task.CompletedTask;
+        var previous = manualCheckQueue;
+        if (!previous.IsCompleted || refreshingManually || updatingMessageFolders || exportCancellation is not null)
+        {
+            if (exportCancellation is null && !updatingMessageFolders)
+                ShowBatchStatus("Mail check queued...", inProgress: true);
+            // Stop the current summary download so another explicit check need not wait
+            // for every historical message in a large folder.
+            if (refreshingManually) folderLoad?.Cancel();
+        }
+        return manualCheckQueue = RunQueuedMailCheckAsync(previous);
+    }
+
+    private async Task RunQueuedMailCheckAsync(Task previous)
+    {
+        try
+        {
+            await previous;
+            var token = mailboxLifetime.Token;
+            while (refreshingManually || updatingMessageFolders || exportCancellation is not null || choosingComposeFiles)
+                await Task.Delay(50, token);
+            await manualRemainingStage;
+            if (backgroundShutdown || IsDisposed || Disposing) return;
+            await RefreshMailAsync(fullRefresh: true, manual: true);
+            await manualRemainingStage;
+        }
+        catch (OperationCanceledException) when (mailboxLifetime.IsCancellationRequested) { }
+        catch (Exception error)
+        {
+            if (!IsDisposed && !Disposing && !backgroundShutdown && exportCancellation is null)
+                ShowBatchStatus(MailOperationError(error, "Could not check for mail. Try again."));
+        }
+    }
+
     // Startup and the button share the same staged, deadline-bounded refresh.
     private Task RefreshStartupMailAsync() => RefreshMailAsync(fullRefresh: true, manual: true);
 
     private async Task RefreshMailAsync(bool fullRefresh, bool manual = false, bool resuming = false)
     {
         if (backgroundShutdown || refreshingManually || (!manual && (recoveringFromSleep && !resuming || refreshingAutomatically || updatingMessageFolders || exportCancellation is not null)) ||
-            choosingComposeFiles || IsDisposed || Disposing ||
-            !accounts.Any(account => account.Mailbox is not null))
+            choosingComposeFiles || IsDisposed || Disposing)
             return;
+
+        if (!accounts.Any(account => account.Mailbox is not null))
+        {
+            if (manual) ShowBatchStatus("Connect an email account in Settings before checking for mail.");
+            return;
+        }
 
         if (!manual)
             refreshingAutomatically = true;
         else
             refreshingManually = true;
         var activity = fullRefresh || manual
-            ? BeginBatchActivity(manual ? "Checking inboxes..." : CheckingForMailStatus) : null;
+            ? BeginBatchActivity(manual ? "Checking inboxes..." : CheckingForMailStatus, replaceExisting: manual) : null;
         var token = mailboxLifetime.Token;
         try
         {
@@ -149,7 +193,7 @@ public partial class MailForm
                         loadingOlderSummaries = count >= 300;
                         UpdateBatchActivity(activity, SummaryLoadingStatus(count));
                         if (loadingOlderSummaries && remainingStage is null)
-                            remainingStage = StartRemainingStageAsync();
+                            remainingStage = manualRemainingStage = StartRemainingStageAsync();
                     } : null);
 
             if (token.IsCancellationRequested || IsDisposed)
@@ -161,7 +205,7 @@ public partial class MailForm
             if (manual)
             {
                 // Summary downloads beyond the first 300 do not delay completion of mail checks.
-                remainingStage ??= StartRemainingStageAsync();
+                remainingStage ??= manualRemainingStage = StartRemainingStageAsync();
                 return;
             }
 
@@ -198,14 +242,17 @@ public partial class MailForm
             await Task.WhenAll(accounts.ToArray().Select(account =>
                 RefreshFolderCounts(account, account.Mailbox, true, token)));
             if (!token.IsCancellationRequested && !IsDisposed && !Disposing &&
-                activity is not null && ReferenceEquals(batchActivity, activity) &&
-                !accounts.Any(account => account.Mailbox is not null && account.ConnectionFailed))
-                ShowBatchStatus("Mail updated.");
+                activity is not null && ReferenceEquals(batchActivity, activity))
+                ShowBatchStatus(accounts.Any(account => account.Mailbox is not null && account.ConnectionFailed)
+                    ? "Some accounts could not be checked. Check your connection and account settings, then try again."
+                    : "Mail updated.");
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception error)
         {
             System.Diagnostics.Debug.WriteLine($"Remaining folder checks failed ({error.GetType().Name}).");
+            if (!IsDisposed && !Disposing && activity is not null && ReferenceEquals(batchActivity, activity))
+                ShowBatchStatus(MailOperationError(error, "Could not check for mail. Try again."));
         }
         finally { EndBatchActivity(activity); }
     }

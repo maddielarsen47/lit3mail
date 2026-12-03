@@ -18,6 +18,23 @@ public partial class MailForm
         folder.Click += async (_, _) => await ExportMessagesAsync(selectionOnly: false);
         exportMenu.Items.AddRange([selection, folder]);
 
+        var messageMenu = new ContextMenuStrip(components!);
+        var saveMessage = new ToolStripMenuItem("Export mail...") { ShortcutKeyDisplayString = "Ctrl+S" };
+        saveMessage.Click += async (_, _) => await ExportMessagesAsync(true);
+        messageMenu.Items.Add(saveMessage);
+        messageMenu.Opening += (_, e) => e.Cancel = !selectionMade || messages.SelectedRows.Count == 0;
+        messages.ContextMenuStrip = messageMenu;
+        messages.CellMouseDown += (_, e) =>
+        {
+            if (e.Button != MouseButtons.Right || e.RowIndex < 0) return;
+            if (!messages.Rows[e.RowIndex].Selected)
+            {
+                messages.ClearSelection();
+                messages.CurrentCell = messages.Rows[e.RowIndex].Cells.Cast<DataGridViewCell>().First(cell => cell.Visible);
+                messages.Rows[e.RowIndex].Selected = true;
+            }
+            _ = SelectCurrentMessage();
+        };
         exportMail.Click += (_, _) =>
         {
             bool available = SelectedFolder?.Account.Mailbox is not null && !updatingMessageFolders && exportCancellation is null;
@@ -50,18 +67,23 @@ public partial class MailForm
         }
     }
 
-    private async Task ExportMessagesAsync(bool selectionOnly, FolderEntry? targetFolder = null)
+    private async Task ExportMessagesAsync(bool selectionOnly, FolderEntry? targetFolder = null,
+        MailSummary? capturedMessage = null, IWin32Window? owner = null, byte[]? originalEml = null)
     {
         if (updatingMessageFolders || exportCancellation is not null ||
-            (targetFolder ?? SelectedFolder) is not { Account.Mailbox: { } mailbox, Folder: { } folder } entry)
+            originalEml is null && (targetFolder ?? SelectedFolder)?.Account.Mailbox is null)
             return;
-        var ids = selectionOnly ? SelectedMessageIds() : null;
-        if (selectionOnly && (!selectionMade || ids?.Count == 0))
+        var entry = targetFolder ?? SelectedFolder;
+        var mailbox = entry?.Account.Mailbox;
+        var folder = entry?.Folder ?? "";
+        var ids = capturedMessage is not null ? new HashSet<Guid> { capturedMessage.Id }
+            : selectionOnly ? SelectedMessageIds() : null;
+        if (selectionOnly && capturedMessage is null && (!selectionMade || ids?.Count == 0))
             return;
 
         if (ids is null)
         {
-            try { ids = (await mailbox.GetExportMessageIdsAsync(folder, mailboxLifetime.Token)).ToHashSet(); }
+            try { ids = (await mailbox!.GetExportMessageIdsAsync(folder, mailboxLifetime.Token)).ToHashSet(); }
             catch (OperationCanceledException) when (mailboxLifetime.IsCancellationRequested) { return; }
             catch (Exception error)
             {
@@ -77,18 +99,18 @@ public partial class MailForm
             return;
         }
         bool single = ids.Count == 1;
-        var singleMessage = single ? messages.Rows.Cast<DataGridViewRow>()
-            .Select(row => (MailSummary)row.Tag!).FirstOrDefault(mail => ids.Contains(mail.Id)) : null;
+        var singleMessage = capturedMessage ?? (single ? messages.Rows.Cast<DataGridViewRow>()
+            .Select(row => (MailSummary)row.Tag!).FirstOrDefault(mail => ids.Contains(mail.Id)) : null);
 
         using var picker = new SaveFileDialog
         {
             Filter = single ? "Email message (*.eml)|*.eml" : "ZIP archive (*.zip)|*.zip",
             DefaultExt = single ? "eml" : "zip", AddExtension = true,
             FileName = single ? new ExportFileNames().Message(singleMessage?.Date, singleMessage?.Subject)
-                : $"{ExportFileNames.SafeStem(entry.Account.Counts.GetValueOrDefault(folder)?.LabelName ?? folder, "Mail")}.zip",
+                : $"{ExportFileNames.SafeStem(entry!.Account.Counts.GetValueOrDefault(folder)?.LabelName ?? folder, "Mail")}.zip",
             RestoreDirectory = true
         };
-        if (picker.ShowDialog(ComposeDialogOwner) != DialogResult.OK)
+        if (picker.ShowDialog(owner ?? ComposeDialogOwner) != DialogResult.OK)
             return;
 
         string target = picker.FileName;
@@ -110,7 +132,10 @@ public partial class MailForm
                 await using (var output = new FileStream(partial, FileMode.CreateNew, FileAccess.Write,
                     FileShare.None, 81920, FileOptions.Asynchronous))
                 {
-                    await WriteMailExportAsync(mailbox, folder, ids, output, progress, cancellation.Token);
+                    if (originalEml is not null)
+                        await output.WriteAsync(originalEml, cancellation.Token);
+                    else
+                        await WriteMailExportAsync(mailbox!, folder, ids, output, progress, cancellation.Token);
                 }
 
                 cancellation.Token.ThrowIfCancellationRequested();

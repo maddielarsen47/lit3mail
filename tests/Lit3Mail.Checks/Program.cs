@@ -6,7 +6,7 @@ using System.Text.Json;
 using Lit3Mail;
 using Microsoft.Data.Sqlite;
 
-internal static class Program
+internal static partial class Program
 {
     private static readonly BindingFlags Instance = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
 
@@ -43,6 +43,66 @@ internal static class Program
                 CheckIndependentEml(Path.Combine(root, "eml"));
                 return 0;
             }
+            if (args is ["--release-review-check"])
+            {
+                CheckExportSelection(Path.Combine(root, "export-selection"));
+                CheckRetryUncertainty(Path.Combine(root, "retry-uncertainty"));
+                Task.Run(() => CheckProtocolStandards(Path.Combine(root, "review-protocols"))).GetAwaiter().GetResult();
+                return 0;
+            }
+            if (args is ["--protocol-ui-check"])
+            {
+                CheckProtocolCompose(Path.Combine(root, "protocol-compose"));
+                return 0;
+            }
+            if (args is ["--protocol-check"])
+            {
+                Task.Run(() => CheckProtocolStandards(Path.Combine(root, "protocols"))).GetAwaiter().GetResult();
+                return 0;
+            }
+            if (args is ["--protocol-network-check"])
+            {
+                Task.Run(CheckProtocolNetwork).GetAwaiter().GetResult();
+                return 0;
+            }
+            if (args is ["--sent-draft-check"])
+            {
+                CheckSentDraftCleanup(Path.Combine(root, "sent-draft-success"), fail: false);
+                CheckSentDraftCleanup(Path.Combine(root, "sent-draft-failure"), fail: true);
+                CheckSentDraftCleanup(Path.Combine(root, "sent-draft-flags"), fail: true, readBeforeMove: true);
+                CheckSentDraftCleanup(Path.Combine(root, "sent-draft-hidden"), fail: false, sourceOpen: false);
+                return 0;
+            }
+            if (args is ["--edit-draft-check"])
+            {
+                CheckEditDraftFirstClick(Path.Combine(root, "edit-draft"));
+                return 0;
+            }
+            if (args is ["--compose-scroll-check"])
+            {
+                CheckComposeScrolling(Path.Combine(root, "compose-scroll"));
+                return 0;
+            }
+            if (args is ["--shutdown-check"])
+            {
+                CheckShutdownWindow(Path.Combine(root, "shutdown"));
+                return 0;
+            }
+            if (args is ["--database-check"])
+            {
+                CheckDatabase(Path.Combine(root, "database"));
+                return 0;
+            }
+            if (args is ["--contact-check"])
+            {
+                CheckContacts(Path.Combine(root, "contacts"));
+                return 0;
+            }
+            if (args is ["--activation-check"])
+            {
+                Task.Run(CheckMailtoActivation).GetAwaiter().GetResult();
+                return 0;
+            }
             if (args is ["--registration-check"])
             {
                 CheckInstalledAppsRegistration();
@@ -56,6 +116,8 @@ internal static class Program
                 Task.Run(CheckRefreshDeadline).GetAwaiter().GetResult();
                 CheckManualRefresh(Path.Combine(root, "refresh"));
                 CheckManualRefresh(Path.Combine(root, "startup-refresh"), startup: true);
+                CheckManualRefresh(Path.Combine(root, "failed-refresh"), fail: true);
+                CheckRepeatedMailChecks(Path.Combine(root, "repeated-refresh"));
                 return 0;
             }
             if (args is ["--sync-check"])
@@ -74,12 +136,16 @@ internal static class Program
                 CheckHtmlRendering(root);
                 return 0;
             }
+            Task.Run(() => CheckProtocolStandards(Path.Combine(root, "protocols"))).GetAwaiter().GetResult();
+            Task.Run(CheckProtocolNetwork).GetAwaiter().GetResult();
             CheckMessageRemovalRecovery().GetAwaiter().GetResult();
             CheckDraftSaveRecovery().GetAwaiter().GetResult();
             CheckSentCopyRecovery().GetAwaiter().GetResult();
             CheckExactSearch();
             Task.Run(CheckExportFormats).GetAwaiter().GetResult();
+            CheckExportSelection(Path.Combine(root, "export-selection"));
             CheckIndependentEml(Path.Combine(root, "eml"));
+            CheckContacts(Path.Combine(root, "contacts"));
             CheckSearchFilters(Path.Combine(root, "search-filters"));
             CheckQuoteHeaderFont();
             CheckUnreadReminderBadge();
@@ -92,6 +158,8 @@ internal static class Program
             Task.Run(CheckRefreshDeadline).GetAwaiter().GetResult();
             CheckManualRefresh(Path.Combine(root, "refresh"));
             CheckManualRefresh(Path.Combine(root, "startup-refresh"), startup: true);
+            CheckManualRefresh(Path.Combine(root, "failed-refresh"), fail: true);
+            CheckRepeatedMailChecks(Path.Combine(root, "repeated-refresh"));
             Task.Run(CheckAccountConcurrency).GetAwaiter().GetResult();
             CheckCache();
             CheckWindowChrome();
@@ -378,6 +446,407 @@ internal static class Program
             "Shutdown cancels Sent confirmation without retrying a write or failing the sent email");
     }
 
+    private static void CheckSentDraftCleanup(string folder, bool fail, bool readBeforeMove = false, bool sourceOpen = true)
+    {
+        Directory.CreateDirectory(folder);
+        using var store = new LocalDatabase(Path.Combine(folder, "draft.db"));
+        using var form = new MailForm(store);
+        _ = form.Handle;
+        var uiContext = new WindowsFormsSynchronizationContext();
+        var previousContext = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(uiContext);
+        var starSaved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var moved = new TaskCompletionSource<MessageMoveResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool remoteRead = false, remoteStar = false;
+        int flagCalls = 0, moveCalls = 0;
+        var mailbox = new SlowCountsMailbox
+        {
+            FlagUpdateHandler = async (_, _, read, star, token) =>
+            {
+                flagCalls++;
+                if (star is not null) { await starSaved.Task.WaitAsync(token); remoteStar = star.Value; }
+                if (read is not null) remoteRead = read.Value;
+            },
+            DeleteHandler = (_, _, token) => { moveCalls++; return moved.Task.WaitAsync(token); }
+        };
+        mailbox.Completion.SetResult(new Dictionary<string, FolderCount>());
+        var accountType = typeof(MailForm).GetNestedType("MailAccount", BindingFlags.NonPublic)!;
+        var account = Activator.CreateInstance(accountType, Instance, null, ["Test", "test@example.test", mailbox], null)!;
+        var accounts = (System.Collections.IList)typeof(MailForm).GetField("accounts", Instance)!.GetValue(form)!;
+        accounts.Clear(); accounts.Add(account);
+        var folderType = typeof(MailForm).GetNestedType("FolderEntry", BindingFlags.NonPublic)!;
+        var entry = Activator.CreateInstance(folderType, Instance, null, [account, "Drafts"], null)!;
+        typeof(MailForm).GetField("selectedFolder", Instance)!.SetValue(form, entry);
+        var mail = new MailSummary(Guid.NewGuid(), "Drafts", false, false, false, "Sent draft", "", DateTime.Now,
+            "test@example.test", "reader@example.test", "", "");
+        var grid = (DataGridView)typeof(MailForm).GetField("messages", Instance)!.GetValue(form)!;
+        var row = (DataGridViewRow)typeof(MailForm).GetMethod("CreateMessageRow", Instance)!.Invoke(form, [mail])!;
+        grid.Rows.Add(row); grid.CurrentCell = row.Cells[3]; row.Selected = true;
+        typeof(MailForm).GetField("selectionMade", Instance)!.SetValue(form, true);
+        var flag = (Task<bool>)typeof(MailForm).GetMethod("SaveMessageFlagAsync", Instance)!
+            .Invoke(form, [entry, mailbox, row, mail, false, true])!;
+        Task<bool>? readUpdate = null;
+        if (readBeforeMove)
+            readUpdate = (Task<bool>)typeof(MailForm).GetMethod("SaveMessageFlagAsync", Instance)!
+                .Invoke(form, [entry, mailbox, row, (MailSummary)row.Tag!, true, true])!;
+        var other = mail with { Id = Guid.NewGuid(), Folder = "Inbox", Subject = "Unrelated message" };
+        if (!sourceOpen)
+        {
+            typeof(MailForm).GetField("selectedFolder", Instance)!.SetValue(form, null);
+            grid.Rows.Clear();
+            grid.Rows.Add((DataGridViewRow)typeof(MailForm).GetMethod("CreateMessageRow", Instance)!.Invoke(form, [other])!);
+        }
+        var draftType = typeof(MailForm).GetNestedType("EditingDraft", BindingFlags.NonPublic)!;
+        var draft = Activator.CreateInstance(draftType, Instance, null, [account, mailbox, mail.Id, mail], null)!;
+        var snapshot = typeof(MailForm).GetMethod("CaptureDraft", Instance)!.Invoke(form, null)!;
+        var cleanup = (Task)typeof(MailForm).GetMethod("RemoveDraftAfterSend", Instance)!.Invoke(form, [draft, snapshot])!;
+        Check(grid.Rows.Count == (sourceOpen ? 0 : 1) && !cleanup.IsCompleted && moveCalls == 0,
+            "Sent draft cleanup is immediate and leaves unrelated folders unchanged while pending flags finish");
+        if (readBeforeMove)
+        {
+            Application.DoEvents();
+            Check(flagCalls == 1 && !readUpdate!.IsCompleted,
+                "Read and star network updates for the same message are serialized before its move");
+        }
+        var blocked = (Task<bool>)typeof(MailForm).GetMethod("SaveMessageFlagAsync", Instance)!
+            .Invoke(form, [entry, mailbox, row, (MailSummary)row.Tag!, true, true])!;
+        Check(blocked.IsCompletedSuccessfully && !blocked.Result,
+            "New flag changes do not race a message already pending a move");
+        starSaved.SetResult();
+        var watch = Stopwatch.StartNew();
+        while (moveCalls == 0 && watch.Elapsed < TimeSpan.FromSeconds(5)) Application.DoEvents();
+        Check(moveCalls == 1 && remoteRead && remoteStar && flag.IsCompletedSuccessfully,
+            "Pending flags complete and the sent draft is marked read before it moves to Trash");
+        if (fail) moved.SetException(new IOException("Simulated move failure"));
+        else moved.SetResult(new MessageMoveResult(true, new Dictionary<Guid, Guid> { [mail.Id] = Guid.NewGuid() }));
+        watch.Restart();
+        while (!cleanup.IsCompleted && watch.Elapsed < TimeSpan.FromSeconds(5)) Application.DoEvents();
+        Check(cleanup.IsCompletedSuccessfully && ((Task<bool>)cleanup).Result == !fail,
+            "Sent-draft cleanup reports its outcome separately from successful delivery");
+        if (fail)
+        {
+            Check(grid.Rows.Count == 1 && grid.Rows[0].Tag is MailSummary restored && restored.Read == readBeforeMove &&
+                restored.Star && remoteRead == readBeforeMove && remoteStar,
+                "A failed Trash move restores the draft while preserving completed read and star changes");
+        }
+        else Check(grid.Rows.Count == (sourceOpen ? 0 : 1) && remoteRead && remoteStar &&
+            (sourceOpen || ((MailSummary)grid.Rows[0].Tag!).Id == other.Id),
+            "A successful sent-draft move keeps it read in Trash without changing an unrelated folder");
+        Check(((System.Collections.IDictionary)typeof(MailForm).GetField("pendingMoves", Instance)!.GetValue(form)!).Count == 0,
+            "Sent-draft cleanup releases pending move tracking");
+        SynchronizationContext.SetSynchronizationContext(previousContext);
+    }
+
+    private static void CheckEditDraftFirstClick(string folder)
+    {
+        Directory.CreateDirectory(folder);
+        using var store = new LocalDatabase(Path.Combine(folder, "draft.db"));
+        using var form = new MailForm(store);
+        _ = form.Handle;
+        var mailbox = new SlowCountsMailbox { DraftCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously) };
+        var accountType = typeof(MailForm).GetNestedType("MailAccount", BindingFlags.NonPublic)!;
+        var account = Activator.CreateInstance(accountType, Instance, null, ["Test", "test@example.test", mailbox], null)!;
+        var accounts = (System.Collections.IList)typeof(MailForm).GetField("accounts", Instance)!.GetValue(form)!;
+        accounts.Clear();
+        accounts.Add(account);
+        var folderType = typeof(MailForm).GetNestedType("FolderEntry", BindingFlags.NonPublic)!;
+        var entry = Activator.CreateInstance(folderType, Instance, null, [account, "Drafts"], null)!;
+        typeof(MailForm).GetField("selectedFolder", Instance)!.SetValue(form, entry);
+        typeof(MailForm).GetField("showingCachedFolder", Instance)!.SetValue(form, true);
+        var mail = new MailSummary(Guid.NewGuid(), "Drafts", true, false, false, "First click draft", "", DateTime.Now,
+            "test@example.test", "reader@example.test", "", "");
+        var grid = (DataGridView)typeof(MailForm).GetField("messages", Instance)!.GetValue(form)!;
+        var row = (DataGridViewRow)typeof(MailForm).GetMethod("CreateMessageRow", Instance)!.Invoke(form, [mail])!;
+        grid.Rows.Add(row);
+        grid.CurrentCell = row.Cells[3];
+        row.Selected = true;
+        typeof(MailForm).GetField("previewContent", Instance)!.SetValue(form,
+            new MailContent("Draft body", "<html><body><a href='https://example.test/first'>First hyperlink</a><p>Draft body</p></body></html>"));
+        typeof(MailForm).GetMethod("PopOutPreview", Instance)!.Invoke(form, [mail, null, null]);
+        var preview = ((System.Collections.IEnumerable)typeof(MailForm).GetField("previewWindows", Instance)!.GetValue(form)!).Cast<Form>().Single();
+        var actions = (FlowLayoutPanel)preview.GetType().GetField("actions", Instance)!.GetValue(preview)!;
+        var edit = actions.Controls.OfType<Button>().Single(button => button.Tag as string == "Edit Draft");
+        var watch = Stopwatch.StartNew();
+        while (!edit.Enabled && watch.Elapsed < TimeSpan.FromSeconds(15)) Application.DoEvents();
+        Check(edit.Enabled, "A cached draft preview enables Edit Draft before a folder reload");
+        // The main selection can change while the preview remains open.
+        typeof(MailForm).GetField("selectedFolder", Instance)!.SetValue(form, null);
+        var uiContext = new WindowsFormsSynchronizationContext();
+        var previousContext = SynchronizationContext.Current;
+        SynchronizationContext.SetSynchronizationContext(uiContext);
+        edit.Focus();
+        edit.PerformClick();
+        watch.Restart();
+        while (mailbox.DraftLoads == 0 && watch.Elapsed < TimeSpan.FromSeconds(5)) Application.DoEvents();
+        Check(mailbox.DraftLoads == 1 && !preview.IsDisposed,
+            "The first Edit Draft click loads the captured draft despite cached or changed main selection");
+        Check(preview.ActiveControl is TextBox && !edit.Enabled,
+            "Loading a draft keeps focus on a header instead of a hyperlink");
+        mailbox.DraftCompletion.SetResult(new OutgoingMail("test@example.test", "", "reader@example.test", "",
+            "First click draft", "Draft body"));
+        watch.Restart();
+        while (!preview.IsDisposed && watch.Elapsed < TimeSpan.FromSeconds(5)) Application.DoEvents();
+        var editor = (Form?)typeof(MailForm).GetField("composeWindow", Instance)!.GetValue(form);
+        var subject = (TextBox)typeof(MailForm).GetField("composeSubject", Instance)!.GetValue(form)!;
+        Check(preview.IsDisposed && editor is { Visible: true } && subject.Text == "First click draft" && mailbox.DraftLoads == 1,
+            "One Edit Draft click opens New Mail and closes the draft preview after loading");
+        SynchronizationContext.SetSynchronizationContext(previousContext);
+    }
+
+    private static void CheckComposeScrolling(string folder)
+    {
+        Directory.CreateDirectory(folder);
+        using var store = new LocalDatabase(Path.Combine(folder, "compose.db"));
+        using var form = new MailForm(store);
+        using var window = (Form)typeof(MailForm).GetMethod("CreateComposeWindow", Instance)!.Invoke(form, null)!;
+        window.WindowState = FormWindowState.Normal;
+        window.ClientSize = new Size(800, 500);
+        var page = (Panel)typeof(MailForm).GetField("composePage", Instance)!.GetValue(form)!;
+        page.Visible = true;
+        window.Show();
+        Application.DoEvents();
+        var scroll = page.Controls.OfType<Panel>().Single(control => control.AutoScroll);
+        var fields = scroll.Controls.OfType<TableLayoutPanel>().Single();
+        var heading = fields.Controls.OfType<Label>().Single(control => control.Text == "New Mail");
+        var help = fields.Controls.OfType<Label>().Single(control => control.Text.StartsWith("Separate multiple addresses"));
+        scroll.AutoScrollPosition = Point.Empty;
+        var before = help.PointToScreen(Point.Empty);
+        scroll.AutoScrollPosition = new Point(0, 180);
+        Application.DoEvents();
+        int viewportTop = scroll.PointToScreen(Point.Empty).Y;
+        Check(scroll.AutoScrollPosition.Y < 0 && help.PointToScreen(Point.Empty).Y < before.Y &&
+            heading.PointToScreen(new Point(0, heading.Height)).Y <= viewportTop &&
+            help.PointToScreen(new Point(0, help.Height)).Y <= viewportTop,
+            "New Mail heading and address help scroll out of view with the form fields");
+    }
+
+    private static void CheckShutdownWindow(string folder)
+    {
+        Directory.CreateDirectory(folder);
+        using var store = new LocalDatabase(Path.Combine(folder, "shutdown.db"));
+        using var form = new MailForm(store);
+        nint handle = form.Handle;
+        var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        typeof(MailForm).GetField("responseFlagCompletion", Instance)!.SetValue(form, pending.Task);
+        var shutdown = (Task)typeof(MailForm).GetMethod("FinishBackgroundShutdownAsync", Instance)!.Invoke(form, null)!;
+        var watch = Stopwatch.StartNew();
+        while (!(bool)typeof(MailForm).GetProperty("HasPendingShutdownWork", Instance)!.GetValue(form)! &&
+            watch.Elapsed < TimeSpan.FromSeconds(1)) Application.DoEvents();
+        Application.DoEvents();
+        Check(!form.Visible && !shutdown.IsCompleted && form.Handle == handle && form.ShowInTaskbar,
+            "Background shutdown keeps the hidden window handle instead of recreating it");
+        pending.SetResult();
+        watch.Restart();
+        while (!shutdown.IsCompleted && watch.Elapsed < TimeSpan.FromSeconds(10)) Application.DoEvents();
+        Check(shutdown.IsCompletedSuccessfully && form.IsDisposed,
+            "Shutdown drains pending work and closes the hidden window");
+    }
+
+    private static void CheckContacts(string folder)
+    {
+        Directory.CreateDirectory(folder);
+        string path = Path.Combine(folder, "contacts.db");
+        using var store = new LocalDatabase(path);
+        store.LoadAccounts();
+        var account = Guid.NewGuid();
+        store.SaveAccounts([new AccountSettings(account, "Alex", "alex@example.com", "", "", "",
+            "imap.example.test", 993, "alex", false, "smtp.example.test", 465, "alex", false,
+            true, 0, "Alex", true, true, true, true, false)], []);
+        store.SaveKnownAddresses(account, "contacts", ["legacy@example.test"]);
+        Sql(path, "ALTER TABLE known_addresses DROP COLUMN name_seen");
+        Sql(path, "ALTER TABLE known_addresses DROP COLUMN company_seen");
+        Sql(path, "ALTER TABLE known_addresses DROP COLUMN name_source");
+        Sql(path, "ALTER TABLE known_addresses DROP COLUMN company_source");
+        Sql(path, "DROP TABLE protocol_settings");
+        Sql(path, "DROP TABLE protocol_actions");
+        Sql(path, "ALTER TABLE known_addresses DROP COLUMN name");
+        Sql(path, "ALTER TABLE known_addresses DROP COLUMN company");
+        Sql(path, "PRAGMA user_version=21");
+        SqliteConnection.ClearAllPools();
+        store.LoadAccounts();
+        Check(store.FindKnownAddresses(account, "contacts", "legacy").Single() == "legacy@example.test",
+            "Contact schema migration preserves existing addresses");
+        using var message = MimeKit.MimeMessage.Load(new MemoryStream(Encoding.UTF8.GetBytes(
+            "From: \"Doe, Jane\" <jane@example.test>\r\nTo: Alex Reader <alex@example.com>\r\n" +
+            "Cc: Other Person <other@example.test>\r\nOrganization: Example Company\r\nSubject: Contacts\r\n\r\nHello")));
+        var contacts = MailContact.FromHeaders(message.From, message.To, message.Cc, message.Bcc, message.ReplyTo, message.Headers);
+        Check(contacts.Single(contact => contact.Address == "jane@example.test") ==
+            new MailContact("jane@example.test", "Doe, Jane", "Example Company") &&
+            contacts.Single(contact => contact.Address == "other@example.test").Company == "",
+            "Header names and organization are captured without assigning the sender company to recipients");
+        var mail = new MailSummary(Guid.NewGuid(), "Inbox", true, false, false, "Contacts", "", DateTime.Now,
+            "jane@example.test", "alex@example.com", "other@example.test", "", Contacts: contacts);
+        store.SaveFolderCache(account, "Inbox", "contacts", [mail]);
+        var cached = store.LoadFolderCache(account, "Inbox", "contacts").Single();
+        Check(cached.Contacts!.SequenceEqual(contacts) && cached.DescribeAddresses("jane@example.test") ==
+            "jane@example.test · Doe, Jane · Example Company" && cached.ContactToolTip.Contains("Other Person"),
+            "Cached correspondents and address tooltips preserve email, name and company");
+        using (var form = new MailForm(new LocalDatabase(Path.Combine(folder, "contact-ui.db"))))
+        {
+            var row = (DataGridViewRow)typeof(MailForm).GetMethod("CreateMessageRow", Instance)!.Invoke(form, [cached])!;
+            Check(row.Cells[4].Value!.ToString() == cached.GetCorrespondentAddresses() &&
+                row.Cells[4].ToolTipText.Contains("jane@example.test · Doe, Jane · Example Company") &&
+                row.Cells[4].ToolTipText.Contains("Other Person"),
+                "Correspondents shows only addresses while its tooltip includes names and companies");
+        }
+        Check(store.FindKnownAddresses(account, "contacts", "DOE").Single() == "jane@example.test" &&
+            store.FindKnownAddresses(account, "contacts", "ample Comp").Single() == "jane@example.test" &&
+            store.FindKnownAddresses(account, "contacts", "@example.test").Count == 3,
+            "Autocomplete searches anywhere in addresses, names and companies without case sensitivity");
+        var incomplete = mail with { Contacts = [new MailContact("jane@example.test", Company: "Message Company")] };
+        var knownContacts = store.FindKnownContacts(account, "contacts", "")
+            .ToDictionary(contact => contact.Address, StringComparer.OrdinalIgnoreCase);
+        var enriched = incomplete with { Contacts = incomplete.TooltipContacts(knownContacts) };
+        Check(enriched.ContactToolTip.Contains("jane@example.test · Doe, Jane · Message Company") &&
+            enriched.ContactToolTip.Contains("other@example.test · Other Person") &&
+            incomplete.Contacts![0].Name == "",
+            "Partial message contacts use saved names without hiding other recipients or changing the message metadata");
+        var namedHeaders = incomplete with { FromAddress = "Current Name <jane@example.test>" };
+        Check(namedHeaders.TooltipContacts(knownContacts).Single(contact => contact.Address == "jane@example.test").Name == "Current Name",
+            "A name present in the message headers takes precedence over a saved fallback name");
+        using (var uiStore = new LocalDatabase(Path.Combine(folder, "contact-fallback-ui.db")))
+        using (var form = new MailForm(uiStore))
+        {
+            _ = form.Handle;
+            var accountType = typeof(MailForm).GetNestedType("MailAccount", BindingFlags.NonPublic)!;
+            var uiAccount = Activator.CreateInstance(accountType, Instance, null, ["Test", "reader@example.test", null], null)!;
+            string uiKey = (string)accountType.GetMethod("ConnectionKey")!.Invoke(uiAccount, null)!;
+            var uiId = (Guid)accountType.GetProperty("Id")!.GetValue(uiAccount)!;
+            uiStore.SaveAccounts([store.LoadAccounts().Single(item => item.Id == account) with { Id = uiId }], []);
+            uiStore.SaveKnownContacts(uiId, uiKey, contacts);
+            var entryType = typeof(MailForm).GetNestedType("FolderEntry", BindingFlags.NonPublic)!;
+            var entry = Activator.CreateInstance(entryType, Instance, null, [uiAccount, "Inbox"], null)!;
+            typeof(MailForm).GetField("selectedFolder", Instance)!.SetValue(form, entry);
+            var load = (Task)typeof(MailForm).GetMethod("LoadTooltipContactsAsync", Instance)!.Invoke(form, [uiAccount, CancellationToken.None])!;
+            var wait = Stopwatch.StartNew();
+            while (!load.IsCompleted && wait.Elapsed < TimeSpan.FromSeconds(5)) Application.DoEvents();
+            Check(load.IsCompletedSuccessfully, "Saved tooltip contacts load for the selected account");
+            var row = (DataGridViewRow)typeof(MailForm).GetMethod("CreateMessageRow", Instance)!.Invoke(form, [incomplete])!;
+            Check(row.Cells[4].ToolTipText.Contains("Doe, Jane") && row.Cells[4].ToolTipText.Contains("Other Person") &&
+                !row.Cells[4].Value!.ToString()!.Contains("Doe, Jane"),
+                "Correspondents tooltips recover saved names while the column still shows only addresses");
+            typeof(MailForm).GetMethod("RefreshPreviewDetails", Instance)!.Invoke(form, [incomplete, entry, null]);
+            var details = (TextBox)typeof(MailForm).GetField("previewDetails", Instance)!.GetValue(form)!;
+            var hints = (ToolTip)details.GetType().GetField("contactHints", Instance)!.GetValue(details)!;
+            Check(hints.GetToolTip(details)?.Contains("Doe, Jane") == true,
+                "Preview address tooltips also recover saved contact names");
+            var anotherAccount = Activator.CreateInstance(accountType, Instance, null, ["Other", "other-account@example.test", null], null)!;
+            var separate = (MailSummary)typeof(MailForm).GetMethod("WithTooltipContacts", Instance)!.Invoke(form, [incomplete, anotherAccount])!;
+            Check(!separate.ContactToolTip.Contains("Doe, Jane"), "Saved tooltip names cannot leak across accounts");
+        }
+        store.SaveKnownAddresses(account, "contacts", ["jane@example.test"]);
+        Check(store.FindKnownContacts(account, "contacts", "Jane").Single().Company == "Example Company",
+            "Learning a bare email address preserves its existing contact details");
+        Check(store.FindKnownAddresses(account, "other-connection", "Jane").Count == 0 &&
+            store.FindKnownAddresses(Guid.NewGuid(), "contacts", "Jane").Count == 0 &&
+            store.FindKnownAddresses(account, "contacts", "%").Count == 0,
+            "Contact lookups stay scoped to the account and treat wildcard characters literally");
+        using var host = new Form();
+        using var field = new TextBox { Text = "Jane", SelectionStart = 4 };
+        host.Controls.Add(field);
+        var autocomplete = new RecipientAutocomplete(host, store, field);
+        typeof(RecipientAutocomplete).GetField("activeField", Instance)!.SetValue(autocomplete, field);
+        var suggestions = (ListBox)typeof(RecipientAutocomplete).GetField("suggestions", Instance)!.GetValue(autocomplete)!;
+        suggestions.Items.Add(contacts[0]);
+        typeof(RecipientAutocomplete).GetMethod("Accept", Instance)!.Invoke(autocomplete, [0]);
+        Check(field.Text == "jane@example.test; ", "Accepting a name lookup inserts only the email address");
+        Check(MailContact.Parse("\"Doe, Jane\" <jane@example.test>; Other Person <other@example.test>")
+            .Select(contact => contact.Address).SequenceEqual(["jane@example.test", "other@example.test"]),
+            "Contact parsing supports quoted names and semicolon-separated recipients");
+        store.SaveKnownContacts(account, "contacts", Enumerable.Range(0, 40)
+            .Select(index => new MailContact($"a{index:00}-midrank@example.test"))
+            .Concat([new MailContact("rankfirst@example.test"), new MailContact("z-name@example.test", "Rank Name"),
+                new MailContact("a-company@example.test", Company: "Rank Company")]));
+        var ranked = store.FindKnownContacts(account, "contacts", "RANK");
+        Check(ranked.Count == 43 && ranked.Take(2).Select(contact => contact.Address)
+            .SequenceEqual(["rankfirst@example.test", "z-name@example.test"]),
+            "Email and name prefixes rank ahead of middle, end and company matches without truncating results");
+        autocomplete.SetAccount(account, "contacts");
+        field.Text = "RANK";
+        field.SelectionStart = field.TextLength;
+        var previousContext = SynchronizationContext.Current;
+        var uiContext = new WindowsFormsSynchronizationContext();
+        SynchronizationContext.SetSynchronizationContext(uiContext);
+        host.Show();
+        host.Activate();
+        field.Focus();
+        SynchronizationContext.SetSynchronizationContext(uiContext);
+        var update = (Task)typeof(RecipientAutocomplete).GetMethod("UpdateAsync", Instance)!.Invoke(autocomplete, [field])!;
+        var watch = Stopwatch.StartNew();
+        while (!update.IsCompleted && watch.Elapsed < TimeSpan.FromSeconds(5)) Application.DoEvents();
+        Check(update.IsCompletedSuccessfully && suggestions.Visible && suggestions.Items.Count == 43 &&
+            suggestions.Height >= 7 * suggestions.ItemHeight && suggestions.Height < 10 * suggestions.ItemHeight,
+            "Autocomplete retains all matching suggestions in a compact scrollable list");
+        for (int index = 1; index < suggestions.Items.Count; index++)
+            typeof(RecipientAutocomplete).GetMethod("HandleKey", Instance)!.Invoke(autocomplete, [field, new KeyEventArgs(Keys.Down)]);
+        Check(suggestions.SelectedIndex == 42 && suggestions.TopIndex > 0,
+            "Keyboard navigation scrolls to suggestions beyond the first eight");
+        void UpdateSuggestions(string text)
+        {
+            field.Focus();
+            field.Text = text;
+            field.SelectionStart = field.TextLength;
+            SynchronizationContext.SetSynchronizationContext(uiContext);
+            var pending = (Task)typeof(RecipientAutocomplete).GetMethod("UpdateAsync", Instance)!.Invoke(autocomplete, [field])!;
+            watch.Restart();
+            while (!pending.IsCompleted && watch.Elapsed < TimeSpan.FromSeconds(5)) Application.DoEvents();
+            Check(pending.IsCompletedSuccessfully, "Autocomplete lookup completes");
+        }
+        void Key(Control control, Keys key) => typeof(Control).GetMethod("OnKeyDown", Instance)!
+            .Invoke(control, [new KeyEventArgs(key)]);
+        UpdateSuggestions("Rank ");
+        Check(suggestions.Visible && suggestions.Items.Count == 2,
+            "A space remains part of the query and continues matching names and companies");
+        UpdateSuggestions("Rank Name");
+        Check(suggestions.Visible && ((MailContact)suggestions.Items[0]).Address == "z-name@example.test",
+            "Autocomplete matches a full name containing spaces");
+        Key(field, Keys.Enter);
+        Check(field.Text == "z-name@example.test; " && !suggestions.Visible,
+            "Enter in the address field accepts only the selected email address");
+        UpdateSuggestions("Example Company");
+        Check(suggestions.Visible && ((MailContact)suggestions.Items[0]).Address == "jane@example.test",
+            "Autocomplete matches a company containing spaces");
+        UpdateSuggestions("Rank");
+        suggestions.Focus();
+        Application.DoEvents();
+        Key(suggestions, Keys.Down);
+        Check(suggestions.SelectedIndex == 1, "Down moves selection when the suggestion list has focus");
+        Key(suggestions, Keys.Up);
+        Check(suggestions.SelectedIndex == 0, "Up moves selection when the suggestion list has focus");
+        Key(suggestions, Keys.Enter);
+        Check(field.Text == "rankfirst@example.test; " && !suggestions.Visible && field.Focused,
+            "Enter accepts a suggestion after scrolling or focusing the list");
+        foreach (char delimiter in new[] { ',', ';' })
+        {
+            UpdateSuggestions("Rank Name");
+            var press = new KeyPressEventArgs(delimiter);
+            typeof(Control).GetMethod("OnKeyPress", Instance)!.Invoke(field, [press]);
+            Check(!press.Handled && !suggestions.Visible, "A recipient separator dismisses suggestions without accepting one");
+            field.SelectedText = delimiter.ToString();
+            Application.DoEvents();
+            Check(!suggestions.Visible && field.Text == "Rank Name" + delimiter,
+                "Typing a separator keeps the entered text and finishes the current lookup");
+        }
+        UpdateSuggestions("Rank");
+        suggestions.Focus();
+        Key(suggestions, Keys.Escape);
+        Application.DoEvents();
+        Check(field.Focused && !suggestions.Visible, "Escape from the suggestion list restores address focus without restarting autocomplete");
+        UpdateSuggestions("Rank");
+        Key(field, Keys.Escape);
+        Check(!suggestions.Visible && field.Text == "Rank", "Escape dismisses autocomplete without changing the entered text");
+        field.Text = "Rank Name";
+        field.SelectionStart = field.TextLength;
+        SynchronizationContext.SetSynchronizationContext(uiContext);
+        var inFlight = (Task)typeof(RecipientAutocomplete).GetMethod("UpdateAsync", Instance)!.Invoke(autocomplete, [field])!;
+        Key(field, Keys.Escape);
+        watch.Restart();
+        while (!inFlight.IsCompleted && watch.Elapsed < TimeSpan.FromSeconds(5)) Application.DoEvents();
+        Check(inFlight.IsCompletedSuccessfully && !suggestions.Visible,
+            "Escape cancels pending lookups so dismissed suggestions do not reappear");
+        SynchronizationContext.SetSynchronizationContext(previousContext);
+    }
+
     private static void CheckSearchFilters(string folder)
     {
         Directory.CreateDirectory(folder);
@@ -476,7 +945,7 @@ internal static class Program
         Check(active.Cancellation.IsCancellationRequested, "App shutdown cancels progressing summary downloads immediately");
     }
 
-    private static void CheckManualRefresh(string folder, bool startup = false)
+    private static void CheckManualRefresh(string folder, bool startup = false, bool fail = false)
     {
         Directory.CreateDirectory(folder);
         using var store = new LocalDatabase(Path.Combine(folder, "refresh.db"));
@@ -487,6 +956,8 @@ internal static class Program
         var accounts = (System.Collections.IList)typeof(MailForm).GetField("accounts", Instance)!.GetValue(form)!;
         accounts.Clear();
         accounts.Add(account);
+        object? earlierActivity = startup ? null : typeof(MailForm).GetMethod("BeginBatchActivity", Instance)!
+            .Invoke(form, ["Background check already running...", false]);
         var refresh = startup
             ? (Task)typeof(MailForm).GetMethod("RefreshStartupMailAsync", Instance)!.Invoke(form, null)!
             : (Task)typeof(MailForm).GetMethod("RefreshMailAsync", Instance)!.Invoke(form, [true, true, false])!;
@@ -499,7 +970,25 @@ internal static class Program
         Check(status.Text == "Inboxes refreshed. Checking remaining folders..." &&
             typeof(MailForm).GetField("batchActivity", Instance)!.GetValue(form) is not null,
             $"{(startup ? "Startup" : "Manual")} refresh keeps the remaining-folders stage visible while sidebar counts are pending");
-        mailbox.Completion.SetResult(new Dictionary<string, FolderCount>());
+        if (!startup)
+        {
+            var pane = (SplitContainer)typeof(MailForm).GetField("mailPane", Instance)!.GetValue(form)!;
+            var bar = (Control)typeof(MailForm).GetField("batchBar", Instance)!.GetValue(form)!;
+            var host = (TableLayoutPanel)typeof(MailForm).GetField("selectionStatusHost", Instance)!.GetValue(form)!;
+            var selection = (Control)typeof(MailForm).GetField("messageSelectionBar", Instance)!.GetValue(form)!;
+            Check(host.Parent == pane.Panel1 && bar.Parent == host && selection.Parent == host &&
+                host.GetRow(selection) == 0 && host.GetRow(bar) == 1,
+                "Mail-check status sits immediately under the selection count");
+            var toggle = (Button)typeof(MailForm).GetField("toggleMessageList", Instance)!.GetValue(form)!;
+            typeof(Control).GetMethod("OnClick", Instance, null, [typeof(EventArgs)], null)!.Invoke(toggle, [EventArgs.Empty]);
+            Check(pane.Panel1Collapsed && host.Parent == pane.Panel2 && bar.Parent == host,
+                "Selection count and status stay together when the email list is collapsed");
+            typeof(MailForm).GetMethod("EndBatchActivity", Instance)!.Invoke(form, [earlierActivity]);
+            Check(typeof(MailForm).GetField("batchActivity", Instance)!.GetValue(form) is not null,
+                "An older background check cannot dismiss the manual check's status");
+        }
+        if (fail) mailbox.Completion.SetException(new IOException("Simulated server failure"));
+        else mailbox.Completion.SetResult(new Dictionary<string, FolderCount>());
         var pending = (System.Collections.IDictionary)typeof(MailForm).GetField("folderCountRefreshes", Instance)!.GetValue(form)!;
         watch.Restart();
         while (pending.Count > 0 && watch.Elapsed < TimeSpan.FromSeconds(2))
@@ -508,8 +997,16 @@ internal static class Program
         Application.DoEvents();
         Check(typeof(MailForm).GetField("batchActivity", Instance)!.GetValue(form) is null,
             "The remaining-folders status finishes when background counts complete");
-        Check(status.Text == "Mail updated.",
+        Check(fail ? status.Text.StartsWith("Some accounts could not be checked.") : status.Text == "Mail updated.",
+            fail ? "A failed mail check leaves a visible error status instead of silently disappearing" :
             $"{(startup ? "Startup" : "Manual")} refresh shows Mail updated. only after remaining-folder checks finish");
+        if (!startup && !fail)
+        {
+            accounts.Clear();
+            var disconnected = (Task)typeof(MailForm).GetMethod("RefreshMailAsync", Instance)!.Invoke(form, [true, true, false])!;
+            Check(disconnected.IsCompletedSuccessfully && status.Text.StartsWith("Connect an email account"),
+                "Checking with no connected accounts explains why no mail can be fetched");
+        }
     }
 
     private static async Task CheckExportFormats()
@@ -537,15 +1034,21 @@ internal static class Program
         public async Task ExportMessageAsync(string folder, Guid id, Stream output, CancellationToken token) =>
             await output.WriteAsync(ExportBytes, token);
         public TaskCompletionSource<IReadOnlyDictionary<string, FolderCount>> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        public Task<IReadOnlyDictionary<string, FolderCount>> GetFolderCountsAsync(CancellationToken token) => Completion.Task.WaitAsync(token);
+        public Func<CancellationToken, Task<IReadOnlyDictionary<string, FolderCount>>>? CountsHandler { get; init; }
+        public Task<IReadOnlyDictionary<string, FolderCount>> GetFolderCountsAsync(CancellationToken token) =>
+            CountsHandler?.Invoke(token) ?? Completion.Task.WaitAsync(token);
         public Task<bool> HasUnreadArrivalsAsync(DateTimeOffset since, CancellationToken token) => Task.FromResult(false);
         public Task<IReadOnlyList<MailSummary>> ListAsync(string folder, string query, CancellationToken token) => Task.FromResult<IReadOnlyList<MailSummary>>([]);
         public Task<MailContent> LoadContentAsync(Guid id, CancellationToken token) => throw new NotSupportedException();
         public Task<IReadOnlyList<MailAttachmentInfo>> GetAttachmentsAsync(Guid id, CancellationToken token) => throw new NotSupportedException();
         public Task DownloadAttachmentAsync(Guid id, string partId, Stream output, CancellationToken token) => throw new NotSupportedException();
-        public Task UpdateFlagsAsync(string folder, Guid id, bool? read, bool? star, CancellationToken token) => throw new NotSupportedException();
+        public Func<string, Guid, bool?, bool?, CancellationToken, Task>? FlagUpdateHandler { get; init; }
+        public Task UpdateFlagsAsync(string folder, Guid id, bool? read, bool? star, CancellationToken token) =>
+            FlagUpdateHandler?.Invoke(folder, id, read, star, token) ?? throw new NotSupportedException();
         public Task<IReadOnlyCollection<Guid>> MarkAllReadAsync(string folder, CancellationToken token) => throw new NotSupportedException();
-        public Task<MessageMoveResult> DeleteAsync(string folder, IReadOnlyCollection<Guid> ids, CancellationToken token) => throw new NotSupportedException();
+        public Func<string, IReadOnlyCollection<Guid>, CancellationToken, Task<MessageMoveResult>>? DeleteHandler { get; init; }
+        public Task<MessageMoveResult> DeleteAsync(string folder, IReadOnlyCollection<Guid> ids, CancellationToken token) =>
+            DeleteHandler?.Invoke(folder, ids, token) ?? throw new NotSupportedException();
         public Task<MessageMoveResult> MoveAsync(string source, string destination, IReadOnlyCollection<Guid> ids, CancellationToken token) => throw new NotSupportedException();
         public async Task ExportAsync(string folder, IReadOnlySet<Guid>? ids, System.IO.Compression.ZipArchive archive, IProgress<(int Done, int Total)> progress, CancellationToken token)
         {
@@ -556,16 +1059,45 @@ internal static class Program
             }
         }
         public Task<DraftSaveResult> SaveDraftAsync(OutgoingMail message, Guid? replacing, CancellationToken token) => throw new NotSupportedException();
-        public Task<OutgoingMail> LoadDraftAsync(Guid id, CancellationToken token) => throw new NotSupportedException();
+        public TaskCompletionSource<OutgoingMail>? DraftCompletion { get; init; }
+        public int DraftLoads { get; private set; }
+        public Task<OutgoingMail> LoadDraftAsync(Guid id, CancellationToken token)
+        {
+            DraftLoads++;
+            return DraftCompletion?.Task.WaitAsync(token) ?? throw new NotSupportedException();
+        }
         public Task RemoveDraftAsync(Guid id, CancellationToken token) => throw new NotSupportedException();
-        public Task<SentMailResult> SendAsync(OutgoingMail message, CancellationToken token) => throw new NotSupportedException();
+        public Func<OutgoingMail, CancellationToken, Task<SentMailResult>>? SendHandler { get; init; }
+        public Task<SentMailResult> SendAsync(OutgoingMail message, CancellationToken token) =>
+            SendHandler?.Invoke(message, token) ?? throw new NotSupportedException();
     }
 
     private static void CheckIndependentEml(string folder)
     {
+        // Use a real STA message loop so WebView2 continuations do not depend on
+        // whichever synchronization context an earlier test left behind.
+        Exception? failure = null;
+        using var pump = new Form { ShowInTaskbar = false, Opacity = 0 };
+        pump.Shown += (_, _) =>
+        {
+            var environment = typeof(HtmlMailPreview).GetField("sharedEnvironment", BindingFlags.NonPublic | BindingFlags.Static)!;
+            var previous = environment.GetValue(null);
+            Directory.CreateDirectory(folder);
+            environment.SetValue(null, Microsoft.Web.WebView2.Core.CoreWebView2Environment.CreateAsync(
+                userDataFolder: Path.Combine(folder, "preview-profile")));
+            try { CheckIndependentEmlCore(folder); }
+            catch (Exception error) { failure = error; }
+            finally { environment.SetValue(null, previous); pump.Close(); }
+        };
+        Application.Run(pump);
+        if (failure is not null) throw new Exception("Independent EML checks failed", failure);
+    }
+
+    private static void CheckIndependentEmlCore(string folder)
+    {
         Directory.CreateDirectory(folder);
         string path = Path.Combine(folder, "example.eml");
-        File.WriteAllText(path, "From: sender@example.test\r\nTo: reader@example.test\r\nSubject: Standalone file\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" +
+        File.WriteAllText(path, "From: Sender Name <sender@example.test>\r\nOrganization: Sender Company\r\nTo: reader@example.test\r\nSubject: Standalone file\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" +
             "<html><body><p>Top of message</p><div style='height:4000px'>Long message</div><a href='https://example.test/footer'>Footer link</a></body></html>");
         using var store = new LocalDatabase(Path.Combine(folder, "eml.db"));
         using var form = new MailForm(store);
@@ -579,7 +1111,7 @@ internal static class Program
         grid.CurrentCell = row.Cells[3];
         row.Selected = true;
         ((TextBox)Field("previewSubject")).Text = "Main preview unchanged";
-        var task = form.OpenEmlAsync(path);
+        var task = (Task)typeof(MailForm).GetMethod("OpenAttachmentFileAsync", Instance)!.Invoke(form, [path])!;
         var watch = Stopwatch.StartNew();
         while (!task.IsCompleted && watch.Elapsed < TimeSpan.FromSeconds(5))
             Application.DoEvents();
@@ -590,12 +1122,29 @@ internal static class Program
         var windows = ((System.Collections.IEnumerable)Field("previewWindows")).Cast<Form>().ToArray();
         Check(windows.Length == 1 && windows[0].Visible && windows[0].Text.Contains("Standalone file"),
             "An EML opens only in its own visible preview window");
+        var headers = windows[0].Controls.OfType<TextBox>().ToArray();
+        var addresses = headers.Single(control => control.AccessibleName == "Message addresses and details");
+        var hints = (ToolTip)addresses.GetType().GetField("contactHints", Instance)!.GetValue(addresses)!;
+        Check(hints.GetToolTip(addresses)?.Contains("sender@example.test · Sender Name · Sender Company") == true,
+            "Preview address tooltips show the email, header name and sender company");
+        addresses.Focus();
+        Application.DoEvents();
+        Check(headers.All(control => !control.TabStop) && addresses.SelectionLength == 0,
+            "Preview headers do not automatically highlight addresses when focused");
+        addresses.Select(0, 4);
+        Check(addresses.SelectionLength == 4, "Preview header text remains selectable for copying");
+        addresses.Select(0, 0);
         var html = (HtmlMailPreview)windows[0].GetType().GetField("html", Instance)!.GetValue(windows[0])!;
         var plainBody = (Control)windows[0].GetType().GetField("body", Instance)!.GetValue(windows[0])!;
+        Check(grid.ContextMenuStrip!.Items.OfType<ToolStripMenuItem>().Any(item => item.ShortcutKeyDisplayString == "Ctrl+S") &&
+            plainBody.ContextMenuStrip!.Items.OfType<ToolStripMenuItem>().Any(item => item.ShortcutKeyDisplayString == "Ctrl+S"),
+            "The inbox and standalone email preview offer save/export with the Ctrl+S shortcut");
         watch.Restart();
         while ((plainBody.Visible || !html.Visible || html.CoreWebView2 is null) && watch.Elapsed < TimeSpan.FromSeconds(20))
             Application.DoEvents();
         Check(html.Visible && html.CoreWebView2 is not null, "The pop-out HTML message finishes loading");
+        var browserExited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        html.CoreWebView2!.Environment.BrowserProcessExited += (_, _) => browserExited.TrySetResult();
         var position = html.CoreWebView2!.ExecuteScriptAsync("JSON.stringify({y:scrollY, tag:document.activeElement?.tagName, height:document.documentElement.scrollHeight, viewport:innerHeight})");
         watch.Restart();
         while (!position.IsCompleted && watch.Elapsed < TimeSpan.FromSeconds(5))
@@ -605,6 +1154,9 @@ internal static class Program
             state.RootElement.GetProperty("y").GetInt32() == 0 && state.RootElement.GetProperty("tag").GetString() != "A",
             "A long pop-out email opens at the top without focusing the footer hyperlink");
         foreach (var window in windows) window.Dispose();
+        watch.Restart();
+        while (!browserExited.Task.IsCompleted && watch.Elapsed < TimeSpan.FromSeconds(15)) Application.DoEvents();
+        Check(browserExited.Task.IsCompleted, "The isolated EML browser exits before its temporary profile is removed");
     }
 
     private static void CheckMailtoCompose(string folder)
@@ -657,6 +1209,13 @@ internal static class Program
             "A second process forwards an email link to the running app without reopening its database");
         Check(await MailtoActivation.TryForwardAsync("mailto:second@example.test", pipeName) && received.TryDequeue(out _),
             "The running app accepts subsequent email links");
+        string eml = Path.Combine(Path.GetTempPath(), "Attached email \u65e5\u672c\u8a9e.EML");
+        Check(await MailtoActivation.TryForwardAsync(eml, pipeName) && received.TryDequeue(out var file) && file == eml,
+            "An EML path with spaces and Unicode is forwarded without reopening the database");
+        Check(!await MailtoActivation.TryForwardAsync("relative.eml", pipeName),
+            "File activation rejects relative paths");
+        Check(await MailtoActivation.TryForwardAsync(link, pipeName) && received.TryDequeue(out _),
+            "The activation listener recovers after an invalid file request");
     }
 
     private static void CheckInstalledAppsRegistration()
@@ -1009,10 +1568,18 @@ internal static class Program
             database.LoadAccounts();
             Check(database.LoadAutomaticRemoteContent(), "automatic remote content remains enabled by default");
             Sql(path, "ALTER TABLE message_body_cache DROP COLUMN attachment_list");
+            Sql(path, "ALTER TABLE known_addresses DROP COLUMN name_seen");
+            Sql(path, "ALTER TABLE known_addresses DROP COLUMN company_seen");
+            Sql(path, "ALTER TABLE known_addresses DROP COLUMN name_source");
+            Sql(path, "ALTER TABLE known_addresses DROP COLUMN company_source");
+            Sql(path, "DROP TABLE protocol_settings");
+            Sql(path, "DROP TABLE protocol_actions");
+            Sql(path, "ALTER TABLE known_addresses DROP COLUMN name");
+            Sql(path, "ALTER TABLE known_addresses DROP COLUMN company");
             Sql(path, "PRAGMA user_version=20");
             SqliteConnection.ClearAllPools();
             database.LoadAccounts();
-            Check(Sql(path, "PRAGMA user_version") == 21, "older database upgrades automatically");
+            Check(Sql(path, "PRAGMA user_version") == 24, "older database upgrades automatically");
             CheckLeaseProbe(path, expected: 10);
             File.WriteAllText(path + ".bak", "existing backup");
             File.WriteAllText(path + ".bak.1", "another backup");
@@ -1024,7 +1591,7 @@ internal static class Program
             // The lease must remain held even when the original database no longer exists.
             CheckLeaseProbe(path, expected: 10);
             database.LoadAccounts();
-            Check(Sql(path, "PRAGMA user_version") == 21, "fresh database opens while the recovery lease remains held");
+            Check(Sql(path, "PRAGMA user_version") == 24, "fresh database opens while the recovery lease remains held");
         }
         CheckLeaseProbe(path, expected: 0);
 
