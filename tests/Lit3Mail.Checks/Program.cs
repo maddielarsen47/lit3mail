@@ -33,6 +33,11 @@ internal static partial class Program
         string root = Directory.CreateTempSubdirectory("Lit3Mail-checks-").FullName;
         try
         {
+            if (args is ["--automatic-draft-check"])
+            {
+                CheckAutomaticDrafts(Path.Combine(root, "automatic-drafts"));
+                return 0;
+            }
             if (args is ["--export-check"])
             {
                 Task.Run(CheckExportFormats).GetAwaiter().GetResult();
@@ -316,6 +321,27 @@ internal static partial class Program
                     store.LoadLocalDraft(id)!.Editor.Subject == "Updated working draft", "Repeated automatic saves update one stable local draft");
                 Check((bool)typeof(MailForm).GetMethod("NeedsComposeCloseDecision", Instance)!.Invoke(form, null)!,
                     "An automatically saved draft still requires a Save or Discard decision when closing");
+                var body = (MailBodyEditor)Field("composeBody");
+                body.InsertHtmlOrText("<p>Kind regards,<br><b>Shaun</b> <a href=\"mailto:shaun@example.test\">Email Shaun</a></p>");
+                string signatureRtf = body.Rtf ?? "";
+                string signatureText = body.GetVisibleText();
+                bool promptSeen = false, editorEnabled = false;
+                using (var promptTimer = new System.Windows.Forms.Timer { Interval = 50 })
+                {
+                    promptTimer.Tick += (_, _) =>
+                    {
+                        var prompt = Application.OpenForms.Cast<Form>().FirstOrDefault(window => window.Text == "Close draft");
+                        if (prompt is null) return;
+                        promptSeen = true;
+                        editorEnabled = body.Enabled;
+                        prompt.DialogResult = DialogResult.Cancel;
+                        promptTimer.Stop();
+                    };
+                    promptTimer.Start();
+                    await (Task)typeof(MailForm).GetMethod("LeaveComposeAsync", Instance)!.Invoke(form, null)!;
+                }
+                Check(promptSeen && editorEnabled && body.Enabled && body.Rtf == signatureRtf && body.GetVisibleText() == signatureText,
+                    "The close prompt preserves the enabled rich-text renderer and Keep Editing retains the HTML signature");
                 ((TextBox)Field("composeSubject")).Text = "Last edit before discard";
                 var discardSave = Save();
                 var discard = (Task<bool>)typeof(MailForm).GetMethod("DiscardLocalComposeDraftAsync", Instance)!.Invoke(form, [session])!;
@@ -758,9 +784,15 @@ internal static partial class Program
             .Concat([new MailContact("rankfirst@example.test"), new MailContact("z-name@example.test", "Rank Name"),
                 new MailContact("a-company@example.test", Company: "Rank Company")]));
         var ranked = store.FindKnownContacts(account, "contacts", "RANK");
-        Check(ranked.Count == 43 && ranked.Take(2).Select(contact => contact.Address)
-            .SequenceEqual(["rankfirst@example.test", "z-name@example.test"]),
-            "Email and name prefixes rank ahead of middle, end and company matches without truncating results");
+        Check(ranked.Count == 43 && ranked[0].Address == "rankfirst@example.test" &&
+            ranked.Skip(1).Take(40).All(contact => contact.Address.Contains("midrank")) &&
+            ranked[41].Address == "z-name@example.test" && ranked[42].Address == "a-company@example.test",
+            "Email prefixes and other email matches rank ahead of name and company matches without truncating results");
+        store.SaveKnownContacts(account, "contacts", [new MailContact("admin.systemxyz@company.com", "Shaun"),
+            new MailContact("shaun@company.com", "Shaun"), new MailContact("team.shaun@company.com")]);
+        Check(store.FindKnownContacts(account, "contacts", "SHAUN").Select(contact => contact.Address)
+            .SequenceEqual(["shaun@company.com", "team.shaun@company.com", "admin.systemxyz@company.com"]),
+            "Email matches precede name-only matches even when both contacts share the same name");
         autocomplete.SetAccount(account, "contacts");
         field.Text = "RANK";
         field.SelectionStart = field.TextLength;

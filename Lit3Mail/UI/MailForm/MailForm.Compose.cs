@@ -573,6 +573,9 @@ public partial class MailForm
                 await pending;
             if (IsDisposed)
                 return;
+            // Disabled RichEdit controls flatten formatted text and expose hyperlink fields.
+            // The modal close prompt blocks editing without disabling the compose controls.
+            composePage.Enabled = true;
             if (!NeedsComposeCloseDecision())
             {
                 CloseCompose();
@@ -585,6 +588,7 @@ public partial class MailForm
                 {
                     [DialogResult.Yes] = "Save Draft", [DialogResult.No] = "Discard", [DialogResult.Cancel] = "Keep Editing"
                 });
+            composePage.Enabled = false;
             if (choice == DialogResult.Yes)
                 await SaveComposeDraftAsync(closeOnLocalFallback: false);
             else if (choice == DialogResult.No && await DiscardLocalComposeDraftAsync(composeSession))

@@ -832,7 +832,9 @@ internal sealed partial class LocalDatabase(string path) : IDisposable
             SELECT address, name, company, name_source, company_source FROM known_addresses
             WHERE account_id = $account AND connection_key = $connection AND
                 (contact_contains(address, $text) OR contact_contains(name, $text) OR contact_contains(company, $text))
-            ORDER BY CASE WHEN contact_starts(address, $text) OR contact_starts(name, $text) THEN 0 ELSE 1 END,
+            ORDER BY CASE WHEN contact_starts(address, $text) THEN 0
+                WHEN contact_contains(address, $text) THEN 1
+                WHEN contact_starts(name, $text) THEN 2 ELSE 3 END,
                 address COLLATE NOCASE
             """;
         command.Parameters.AddWithValue("$account", account.ToString());
