@@ -14,7 +14,7 @@ internal sealed record AccountSettings(
     string IncomingHost, int IncomingPort, string IncomingUser, bool IncomingStartTls,
     string OutgoingHost, int OutgoingPort, string OutgoingUser, bool OutgoingStartTls, bool Expanded, int Position,
     string ProfileName, bool ProfileUsesAccountName, bool IncomingUsesEmail, bool OutgoingUsesEmail,
-    bool DesktopNotifications, bool EnableHtmlSignature, string SignatureFilePath = "");
+    bool DesktopNotifications, bool EnableHtmlSignature, string SignatureFilePath = "", string SenderName = "");
 
 internal sealed record DraftEditorState(string To, string Cc, string Bcc, string ReplyTo, string Subject,
     bool UsesDefaultReplyTo, string BodyRtf, ComposeSignatureRange Signature, ComposeHtmlQuote? HtmlQuote = null,
@@ -72,7 +72,7 @@ internal sealed partial class LocalDatabase(string path) : IDisposable
     internal const int FolderCacheLimit = 1000;
     private const int MaxCachedBodyPartBytes = 4 * 1024 * 1024;
     private const int MaxOpenedPreviewCacheBytes = 128 * 1024 * 1024;
-    private const int SchemaVersion = 24;
+    private const int SchemaVersion = 25;
 
     private sealed record CachedMessage(Guid Id, bool Read, bool Star, bool Attachments,
         string Subject, string Correspondents, DateTime Date,
@@ -551,12 +551,18 @@ internal sealed partial class LocalDatabase(string path) : IDisposable
             command.ExecuteNonQuery();
         }
 
+        if (version < 25)
+        {
+            command.CommandText = "ALTER TABLE accounts ADD COLUMN sender_name TEXT NOT NULL DEFAULT ''; PRAGMA user_version = 25;";
+            command.ExecuteNonQuery();
+        }
+
         command.CommandText = """
             SELECT id, name, email, reply_to, organisation, signature,
                    incoming_host, incoming_port, incoming_user, incoming_starttls,
                    outgoing_host, outgoing_port, outgoing_user, outgoing_starttls, expanded, position,
                    profile_name, profile_uses_account_name, incoming_uses_email, outgoing_uses_email, desktop_notifications,
-                   enable_html_signature, signature_file_path
+                   enable_html_signature, signature_file_path, sender_name
             FROM accounts ORDER BY position, rowid
             """;
         var accounts = new List<AccountSettings>();
@@ -568,7 +574,7 @@ internal sealed partial class LocalDatabase(string path) : IDisposable
                     reader.GetInt32(7), reader.GetString(8), reader.GetBoolean(9), reader.GetString(10),
                     reader.GetInt32(11), reader.GetString(12), reader.GetBoolean(13), reader.GetBoolean(14),
                     reader.GetInt32(15), reader.GetString(16), reader.GetBoolean(17),
-                    reader.GetBoolean(18), reader.GetBoolean(19), reader.GetBoolean(20), reader.GetBoolean(21), reader.GetString(22)));
+                    reader.GetBoolean(18), reader.GetBoolean(19), reader.GetBoolean(20), reader.GetBoolean(21), reader.GetString(22), reader.GetString(23)));
         }
         transaction.Commit();
         return accounts;
@@ -660,13 +666,13 @@ internal sealed partial class LocalDatabase(string path) : IDisposable
                     incoming_host, incoming_port, incoming_user, incoming_starttls,
                     outgoing_host, outgoing_port, outgoing_user, outgoing_starttls, expanded, position,
                     profile_name, profile_uses_account_name, incoming_uses_email, outgoing_uses_email, desktop_notifications,
-                   enable_html_signature, signature_file_path
+                   enable_html_signature, signature_file_path, sender_name
                 ) VALUES (
                     $id, $name, $email, $replyTo, $organisation, $signature,
                     $incomingHost, $incomingPort, $incomingUser, $incomingStartTls,
                     $outgoingHost, $outgoingPort, $outgoingUser, $outgoingStartTls, $expanded, $position,
                     $profileName, $profileUsesAccountName, $incomingUsesEmail, $outgoingUsesEmail, $desktopNotifications,
-                    $enableHtmlSignature, $signatureFilePath
+                    $enableHtmlSignature, $signatureFilePath, $senderName
                 )
                 ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name, email = excluded.email, reply_to = excluded.reply_to,
@@ -680,7 +686,7 @@ internal sealed partial class LocalDatabase(string path) : IDisposable
                     incoming_uses_email = excluded.incoming_uses_email, outgoing_uses_email = excluded.outgoing_uses_email,
                     desktop_notifications = excluded.desktop_notifications,
                     enable_html_signature = excluded.enable_html_signature,
-                    signature_file_path = excluded.signature_file_path
+                    signature_file_path = excluded.signature_file_path, sender_name = excluded.sender_name
                 """;
             command.Parameters.Clear();
             command.Parameters.AddWithValue("$id", account.Id.ToString());
@@ -706,6 +712,7 @@ internal sealed partial class LocalDatabase(string path) : IDisposable
             command.Parameters.AddWithValue("$desktopNotifications", account.DesktopNotifications);
             command.Parameters.AddWithValue("$enableHtmlSignature", account.EnableHtmlSignature);
             command.Parameters.AddWithValue("$signatureFilePath", account.SignatureFilePath);
+            command.Parameters.AddWithValue("$senderName", account.SenderName);
             command.ExecuteNonQuery();
         }
         transaction.Commit();

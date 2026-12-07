@@ -16,8 +16,16 @@ public partial class MailForm
         if (rebuildingRows)
             return;
         int selectedCount = messages.SelectedRows.Count;
-        findSentBySubject.Visible = SelectedFolder?.Folder == "Inbox";
-        findSentBySubject.Enabled = openedEml is null && SelectedMessage is { } message &&
+        notSpam.Visible = openedEml is null && CanMarkNotSpam(SelectedFolder);
+        notSpam.Enabled = notSpam.Visible && selectedCount > 0 && !NetworkUnavailable() && !updatingMessageFolders;
+        bool fromSent = SelectedFolder?.Folder == "Sent";
+        string targetFolder = fromSent ? "Inbox" : "Sent";
+        findRelatedBySubject.Visible = SelectedFolder?.Folder is "Inbox" or "Sent";
+        findRelatedBySubject.AccessibleName = $"Find emails in {targetFolder} with this subject";
+        findRelatedBySubject.Tag = ToolbarIcon.Send;
+        subjectSearchHints?.SetToolTip(findRelatedBySubject, $"Search {targetFolder} for this email's subject");
+        findRelatedBySubject.Invalidate();
+        findRelatedBySubject.Enabled = openedEml is null && SelectedMessage is { } message &&
             !string.IsNullOrWhiteSpace(message.Subject);
         popOutPreview.Enabled = openedEml is not null || selectionMade && selectedCount == 1;
         bool filePreview = openedEml is not null && selectedCount == 0;

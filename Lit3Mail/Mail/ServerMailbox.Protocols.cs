@@ -18,12 +18,6 @@ internal sealed partial class ServerMailbox
         return await folder.GetMessageAsync(uid, token);
     }
 
-    public async Task<MessageProtocolDetails> LoadProtocolDetailsAsync(Guid id, CancellationToken token)
-    {
-        using var message = await LoadProtocolMessageAsync(id, token);
-        return MessageProtocolDetails.FromHeaders(message.Headers) with { DeliveryReport = MailProtocols.DescribeReport(message) };
-    }
-
     public async Task<Uri> VerifyOneClickUnsubscribeAsync(Guid id, CancellationToken token)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);

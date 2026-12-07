@@ -118,7 +118,7 @@ internal sealed record MailContent(string Body, string? Html = null,
 }
 internal sealed record OutgoingMail(string From, string ReplyTo, string To, string Cc, string Subject, string Body, string? Html = null,
     IReadOnlyList<InlineMailImage>? InlineImages = null, string Bcc = "", IReadOnlyList<MailFileAttachment>? Files = null, ReplyHeaders? Thread = null,
-    bool RequestDelivery = false, bool RequestReadReceipt = false, string? SubmissionId = null, bool RetryUncertain = false);
+    bool RequestDelivery = false, bool RequestReadReceipt = false, string? SubmissionId = null, bool RetryUncertain = false, string SenderName = "", string Organisation = "");
 internal sealed record FolderCount(int Unread, int Total, string? LabelName = null, bool HasCounts = true);
 internal sealed record SentMailResult(MailSummary? Summary, string? Warning = null);
 internal sealed record DraftSaveResult(MailSummary? Summary, bool Replaced = false, string? Warning = null);

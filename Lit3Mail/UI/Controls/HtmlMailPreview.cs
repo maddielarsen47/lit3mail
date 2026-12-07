@@ -321,14 +321,15 @@ internal sealed class HtmlMailPreview : WebView2
             CoverInitialRender();
         SetMemoryTarget(false);
         int version = displayVersion;
-        await navigationGate.WaitAsync();
+        if (!await navigationGate.WaitAsync(TimeSpan.FromSeconds(30)))
+            return false;
         bool showingDocument = false;
         try
         {
             if (IsDisposed || version != displayVersion)
                 return false;
 
-            await (initialization ??= InitializeBrowserAsync());
+            await (initialization ??= InitializeBrowserAsync()).WaitAsync(TimeSpan.FromSeconds(15));
             if (IsDisposed || version != displayVersion)
                 return false;
 
@@ -433,6 +434,7 @@ internal sealed class HtmlMailPreview : WebView2
         var options = environment.CreateCoreWebView2ControllerOptions();
         options.IsInPrivateModeEnabled = true;
         await EnsureCoreWebView2Async(environment, options);
+        if (IsDisposed) return;
         var core = CoreWebView2;
         AttachMemoryOwner();
         SetMemoryTarget(lowMemoryRequested);

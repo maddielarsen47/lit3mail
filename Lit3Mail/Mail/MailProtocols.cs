@@ -31,12 +31,11 @@ internal sealed record MessageProtocolDetails(string? MessageId, string? ReturnP
         headers?["Auto-Submitted"] is { } automatic && !automatic.Trim().Equals("no", StringComparison.OrdinalIgnoreCase) ||
             ContentType.TryParse(headers?["Content-Type"], out var contentType) && contentType.IsMimeType("multipart", "report"));
 
-    internal string DescribeAuthentication(IEnumerable<string> trustedServices) => string.Join(Environment.NewLine + Environment.NewLine,
+    internal string DescribeAuthentication() => string.Join(Environment.NewLine + Environment.NewLine,
         AuthenticationResults.Select(value =>
         {
             if (!TryParseAuthentication(value, out var parsed)) return "Malformed, unverified authentication header: " + value;
-            bool trusted = trustedServices.Contains(parsed!.AuthenticationServiceIdentifier, StringComparer.OrdinalIgnoreCase);
-            return (trusted ? "Trusted receiving-server report: " : "Unverified header report: ") + parsed.AuthenticationServiceIdentifier +
+            return "Unverified header report: " + parsed!.AuthenticationServiceIdentifier +
                 Environment.NewLine + string.Join(Environment.NewLine, parsed.Results.Select(result =>
                     $"{result.Method}: {result.Result}"));
         }));

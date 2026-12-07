@@ -844,7 +844,8 @@ public partial class MailForm
                         subject.Length == 0 ? "(No subject)" : subject, content.Body, content.Html, content.InlineImages,
                         Bcc: bcc, Files: snapshot.Files, Thread: originalMessage?.Thread,
                         RequestDelivery: snapshot.RequestDelivery, RequestReadReceipt: snapshot.RequestReadReceipt,
-                        SubmissionId: snapshot.SubmissionId, RetryUncertain: snapshot.DeliveryUncertain), mailboxLifetime.Token);
+                        SubmissionId: snapshot.SubmissionId, RetryUncertain: snapshot.DeliveryUncertain,
+                        SenderName: sender.Name, Organisation: sender.Organisation), mailboxLifetime.Token);
                 }
                 finally { sendGate.Release(); }
             }
@@ -1108,7 +1109,8 @@ public partial class MailForm
                 saved = await mailbox.SaveDraftAsync(new(sender.Email.Trim(), snapshot.ReplyTo.Trim(),
                     snapshot.To, snapshot.Cc, snapshot.Subject, content.Body, content.Html, content.InlineImages,
                     Bcc: snapshot.Bcc, Files: snapshot.Files, Thread: snapshot.Response?.Thread,
-                    RequestDelivery: snapshot.RequestDelivery, RequestReadReceipt: snapshot.RequestReadReceipt), replacing, mailboxLifetime.Token);
+                    RequestDelivery: snapshot.RequestDelivery, RequestReadReceipt: snapshot.RequestReadReceipt,
+                    SenderName: sender.Name, Organisation: sender.Organisation), replacing, mailboxLifetime.Token);
             }
             catch (OperationCanceledException) when (mailboxLifetime.IsCancellationRequested)
             {
@@ -1481,6 +1483,10 @@ public partial class MailForm
         input.WordWrap = true;
         var frame = CreateTextField(input);
         frame.Dock = DockStyle.Top;
+        // Keep the native editor inside the padding even while hidden rows are
+        // being restored. Fill docking can temporarily extend it over the frame.
+        input.Dock = DockStyle.Top;
+        input.AutoSize = false;
         input.TextChanged += (_, _) => ResizeField();
         input.FontChanged += (_, _) => ResizeField();
         input.SizeChanged += (_, _) => ResizeField();
@@ -1493,8 +1499,16 @@ public partial class MailForm
             if (input.Width <= 0)
                 return;
             int lines = Math.Max(1, input.GetLineFromCharIndex(input.TextLength) + 1);
-            frame.Height = input.PreferredHeight + (lines - 1) * input.Font.Height +
-                frame.Padding.Vertical + 2;
+            int editorHeight = Math.Max(input.PreferredHeight, input.Font.Height) +
+                (lines - 1) * input.Font.Height;
+            int height = editorHeight + frame.Padding.Vertical + 2;
+            if (input.Height != editorHeight)
+                input.Height = editorHeight;
+            // Hidden address rows can be laid out at zero height. Reserve the full
+            // editor and padding when they return so the next row cannot clip the border.
+            frame.MinimumSize = new Size(0, height);
+            frame.Height = height;
+            frame.Invalidate();
         }
     }
 

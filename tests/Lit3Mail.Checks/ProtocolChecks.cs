@@ -28,6 +28,20 @@ internal static partial class Program
         typeof(MailForm).GetMethod("OpenCompose", Instance)!.Invoke(form, [Field("composeTo"), true]);
         Check(delivery.Checked && read.Checked && ((Label)Field("composeStatus")).Text.Contains("uncertain"),
             "Notification choices restore with the draft and uncertain delivery is visible in New Mail");
+        var addressDetails = (CheckBox)Field("composeAddressDetails");
+        var replyTo = (TextBox)Field("composeReplyTo");
+        foreach (int width in new[] { 700, 450, 900 })
+        {
+            addressDetails.Checked = false;
+            form.Width = width;
+            replyTo.Text = "reader@example.test";
+            addressDetails.Checked = true;
+            Application.DoEvents();
+            var frame = replyTo.Parent!;
+            Check(replyTo.Bottom < frame.ClientSize.Height - 1 &&
+                replyTo.Top >= frame.Padding.Top,
+                "Reply-To editor stays inside its border after expanding and resizing address fields");
+        }
         var headers = new MimeKit.HeaderList(); headers.Add("Authentication-Results", "mx.example.test; dkim=pass header.d=example.test");
         headers.Add("List-Unsubscribe", "<https://example.test/unsubscribe>");
         var mail = new MailSummary(Guid.NewGuid(), "Inbox", false, false, false, "Details", "", DateTime.Now,
@@ -42,9 +56,9 @@ internal static partial class Program
             try
             {
                 var layout = dialog.Controls.OfType<TableLayoutPanel>().Single();
-                var information = layout.Controls.OfType<TextBox>().Single(control => control.Multiline);
+                var information = layout.Controls.OfType<RichTextBox>().Single();
                 var buttons = layout.Controls.OfType<FlowLayoutPanel>().Single().Controls.OfType<Button>().ToArray();
-                inspected = information.Text.Contains("Unverified header report") &&
+                inspected = information.Text.Contains("Unverified report") &&
                     buttons.Single(button => button.Text == "Unsubscribe...").Enabled &&
                     !buttons.Single(button => button.Text == "Send read receipt...").Enabled;
             }
@@ -54,7 +68,7 @@ internal static partial class Program
         timer.Start();
         var context = new WindowsFormsSynchronizationContext(); var previous = SynchronizationContext.Current;
         SynchronizationContext.SetSynchronizationContext(context);
-        var task = (Task)typeof(MailForm).GetMethod("ShowMessageProtocolsAsync", Instance)!.Invoke(form, [mail, null, form])!;
+        var task = (Task)typeof(MailForm).GetMethod("ShowMessageProtocolsAsync", Instance)!.Invoke(form, [mail, null, form, null])!;
         var watch = System.Diagnostics.Stopwatch.StartNew();
         while (!task.IsCompleted && watch.Elapsed < TimeSpan.FromSeconds(5)) Application.DoEvents();
         SynchronizationContext.SetSynchronizationContext(previous);
@@ -65,6 +79,31 @@ internal static partial class Program
     private static async Task CheckProtocolStandards(string folder)
     {
         Directory.CreateDirectory(folder);
+        foreach (bool draft in new[] { false, true })
+        {
+            var identity = new OutgoingMail("sender@example.test", "sender@example.test", "reader@example.test", "", "Identity", "Body",
+                SenderName: "Mäddie, Example", Organisation: "Example & Co");
+            MimeMessage Build(OutgoingMail mail) => (MimeMessage)typeof(ServerMailbox)
+                .GetMethod("CreateOutgoingMessage", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+                .Invoke(null, [mail, "identity@example.test", draft])!;
+            using var named = Build(identity);
+            using var identityWire = new MemoryStream();
+            named.WriteTo(identityWire); identityWire.Position = 0;
+            using var decoded = MimeMessage.Load(identityWire);
+            Check(decoded.From.Mailboxes.Single().Name == identity.SenderName &&
+                decoded.ReplyTo.Mailboxes.Single().Name == identity.SenderName &&
+                decoded.Headers["Organization"] == identity.Organisation,
+                "Sender names and Organization survive MIME encoding for sent messages and server drafts");
+            using var different = Build(identity with { ReplyTo = "other@example.test" });
+            Check(string.IsNullOrEmpty(different.ReplyTo.Mailboxes.Single().Name),
+                "A different Reply-To address does not inherit the sender name");
+            using var unnamed = Build(identity with { SenderName = "", Organisation = "" });
+            Check(string.IsNullOrEmpty(unnamed.From.Mailboxes.Single().Name) && unnamed.Headers["Organization"] is null,
+                "Blank identity settings preserve address-only sending and omit Organization");
+            using var injected = Build(identity with { Organisation = "Example\r\nBcc: other@example.test" });
+            Check(injected.Bcc.Count == 0 && !injected.Headers["Organization"]!.Contains('\n'),
+                "Identity header values cannot inject additional headers");
+        }
         using var outgoing = (MimeMessage)typeof(ServerMailbox).GetMethod("CreateOutgoingMessage", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
             .Invoke(null, [new OutgoingMail("sender@example.test", "", "reader@example.test", "", "Receipt options", "Body",
                 Bcc: "hidden@example.test", RequestDelivery: true, RequestReadReceipt: true), "submission@example.test", false])!;
@@ -95,10 +134,9 @@ internal static partial class Program
         var protocols = MessageProtocolDetails.FromHeaders(headers);
         Check(protocols.UnsubscribeLinks.Length == 2 && protocols.OneClick && protocols.ReadReceiptTarget()!.Address == "receipt@example.test",
             "List and receipt headers are parsed without triggering any external action");
-        Check(protocols.DescribeAuthentication([]).Contains("Unverified") &&
-            protocols.DescribeAuthentication(["mx.example.test"]).Contains("Trusted receiving-server") &&
-            protocols.DescribeAuthentication(["other.example.test"]).Contains("Unverified"),
-            "Authentication reports are unverified unless their exact receiving-server identifier is explicitly trusted");
+        Check(protocols.DescribeAuthentication().Contains("Unverified") &&
+            !protocols.DescribeAuthentication().Contains("Trusted receiving-server"),
+            "Authentication reports are always labelled unverified");
         Check((protocols with { Automatic = true }).ReadReceiptTarget() is null &&
             (protocols with { ReceiptOptions = "signed-receipt-protocol = required, pkcs7-signature" }).ReadReceiptTarget() is null,
             "Automatic messages and unsupported mandatory receipt options do not offer a receipt action");
@@ -134,9 +172,6 @@ internal static partial class Program
         store.SaveAccounts([new AccountSettings(account, "Reader", "reader@example.test", "", "", "",
             "imap.example.test", 993, "reader", false, "smtp.example.test", 465, "reader", false,
             true, 0, "Reader", true, true, true, true, false)], []);
-        store.SaveTrustedAuthServices(account, "connection", "mx.example.test");
-        Check(store.LoadTrustedAuthServices(account, "connection") == "mx.example.test" && store.LoadTrustedAuthServices(account, "changed") == "",
-            "Authentication trust is saved per account and connection, not inferred from an email header");
         Check(store.ClaimProtocolAction(account, "connection", "original@example.test", "mdn") &&
             !store.ClaimProtocolAction(account, "connection", "original@example.test", "mdn"),
             "Concurrent receipt clicks are claimed once in the persistent database");

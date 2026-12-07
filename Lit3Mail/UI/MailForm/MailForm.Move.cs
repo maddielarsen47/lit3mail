@@ -4,6 +4,20 @@ public partial class MailForm
 {
     private const string MessageMoveFormat = "Lit3Mail.MessageMove";
     private readonly Button moveMail = new() { Text = "Move...", AutoSize = true, FlatStyle = FlatStyle.Flat, Enabled = false };
+    private readonly Button notSpam = new() { Text = "Not spam", AutoSize = true,
+        FlatStyle = FlatStyle.Flat, Visible = false, Enabled = false };
+
+    private static bool CanMarkNotSpam(FolderEntry? entry) =>
+        entry is { Account.Mailbox: ServerMailbox { IsGmail: true }, Folder: { } folder } &&
+        MailFolders.IsSpamFolder(entry.Account.Counts.GetValueOrDefault(folder)?.LabelName ?? folder);
+
+    private async Task MarkSelectedNotSpamAsync()
+    {
+        if (openedEml is not null || SelectedFolder is not { } entry || !CanMarkNotSpam(entry) || NetworkUnavailable())
+            return;
+        await ChangeMessageFolderAsync(entry, SelectedMessageIds(), "Inbox", deleting: false);
+    }
+
     private bool updatingMessageFolders => pendingMoves.Count > 0 || markingFolderRead;
     private readonly Dictionary<(FolderEntry Source, IMailbox Mailbox), HashSet<Guid>> pendingMoves = new();
     private Task messageFolderChange = Task.CompletedTask;

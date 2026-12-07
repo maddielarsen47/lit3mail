@@ -40,9 +40,10 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
     private sealed record PreviewStructure(BodyPartText? Text, BodyPartText? Html,
         BodyPartBasic[] InlineParts, IReadOnlyList<MailAttachmentInfo> Attachments);
 
-    private async Task ConnectAsync(MailService client, MailEndpoint endpoint, CancellationToken token, int timeoutMilliseconds = 30000)
+    private async Task ConnectAsync(MailService client, MailEndpoint endpoint, CancellationToken token, int timeoutMilliseconds = 30000, Action<string>? progress = null)
     {
         client.Timeout = timeoutMilliseconds;
+        progress?.Invoke("Connecting / TLS");
         try
         {
             await client.ConnectAsync(endpoint.Host, endpoint.Port,
@@ -54,6 +55,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
         }
         client.AuthenticationMechanisms.Remove("XOAUTH2");
         client.AuthenticationMechanisms.Remove("OAUTHBEARER");
+        progress?.Invoke("Authentication");
         await client.AuthenticateAsync(endpoint.User, endpoint.Password, token);
     }
 
@@ -1512,6 +1514,9 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
         return new(null, "Message sent successfully. The Sent copy could not be confirmed. Check Sent before saving another copy; do not resend the email.");
     }
 
+    private static string CleanIdentityHeader(string value) =>
+        string.Join(" ", value.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)).Trim();
+
     private static MimeMessage CreateOutgoingMessage(OutgoingMail mail, string messageId, bool draft = false)
     {
         var message = new MimeMessage
@@ -1525,11 +1530,20 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
             message.InReplyTo = thread.InReplyTo;
             message.References.AddRange(thread.References);
         }
-        message.From.Add(MailboxAddress.Parse(mail.From));
+        string senderName = CleanIdentityHeader(mail.SenderName);
+        var from = MailboxAddress.Parse(mail.From);
+        if (senderName.Length > 0) from.Name = senderName;
+        message.From.Add(from);
+        string organisation = CleanIdentityHeader(mail.Organisation);
+        if (organisation.Length > 0) message.Headers.Add("Organization", organisation);
         if (draft && MailboxAddress.TryParse(mail.ReplyTo, out var replyTo))
             message.ReplyTo.Add(replyTo);
         else if (!draft && !string.IsNullOrWhiteSpace(mail.ReplyTo))
             message.ReplyTo.Add(MailboxAddress.Parse(mail.ReplyTo));
+        foreach (var address in message.ReplyTo.Mailboxes)
+            if (senderName.Length > 0 && string.IsNullOrEmpty(address.Name) &&
+                address.Address.Equals(from.Address, StringComparison.OrdinalIgnoreCase))
+                address.Name = senderName;
         AddRecipients(message.To, mail.To, draft);
         AddRecipients(message.Cc, mail.Cc, draft);
         AddRecipients(message.Bcc, mail.Bcc, draft);

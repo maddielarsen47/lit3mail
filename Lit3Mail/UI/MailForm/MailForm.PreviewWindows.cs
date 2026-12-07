@@ -35,11 +35,19 @@ public partial class MailForm
             mailbox is ServerMailbox server && server.KnowsMessage(mail.Id));
         var window = new PreviewWindow(mail, LoadContent, mailbox, ShouldShowRemoteContent(mail.Id),
             mailboxLifetime.Token, entry is not null && openedEml?.Id != mail.Id,
-            entry?.Folder == "Drafts", RunAction, CloseMoveMenu, OpenAttachmentFileAsync,
-            owner => ShowMessageProtocolsAsync(mail, entry?.Account, owner),
+            entry?.Folder == "Drafts", CanMarkNotSpam(entry), RunAction, CloseMoveMenu, OpenAttachmentFileAsync,
+            owner => ShowMessageProtocolsAsync(mail, entry?.Account, owner, owner.Content),
             owner => originalEml is not null || entry is not null && ReferenceEquals(entry.Account.Mailbox, mailbox)
                 ? ExportMessagesAsync(true, entry, mail, owner, originalEml) : Task.CompletedTask,
-            WithTooltipContacts(mail, entry?.Account).ContactToolTip)
+            WithTooltipContacts(mail, entry?.Account).ContactToolTip,
+            (owner, unsubscribe, receipt) =>
+            {
+                var details = mail.Protocols ?? new MessageProtocolDetails(null, null, [], [], false, null, null, false);
+                unsubscribe.Visible = unsubscribe.Enabled = details.UnsubscribeLinks.Length > 0;
+                receipt.Visible = receipt.Enabled = details.ReadReceiptTarget() is not null &&
+                    entry?.Account.Mailbox is ServerMailbox && database is not null;
+                BindMessageProtocolActions(owner, mail, entry?.Account, () => details, unsubscribe, receipt, closeOnMailto: false);
+            })
         {
             Icon = Icon, Font = Font, BackColor = preview.BackColor, ForeColor = previewSubject.ForeColor
         };
@@ -126,6 +134,11 @@ public partial class MailForm
                     return;
                 switch (action)
                 {
+                    case "Not spam":
+                        if (CanMarkNotSpam(entry) && !NetworkUnavailable() &&
+                            await ChangeMessageFolderAsync(entry, [mail.Id], "Inbox", deleting: false) && !source.IsDisposed)
+                            source.Close();
+                        break;
                     case "Delete": await DeleteSelectedMessages(); break;
                     case "Move":
                         var menu = new ContextMenuStrip();
@@ -175,7 +188,7 @@ public partial class MailForm
     {
         private readonly CancellationTokenSource lifetime;
         private readonly CancellationToken loadToken;
-        private readonly HtmlMailPreview html = new() { Dock = DockStyle.Fill, AccessibleName = "HTML email body" };
+        private HtmlMailPreview html = new() { Dock = DockStyle.Fill, AccessibleName = "HTML email body" };
         private readonly PaddedMailBody body = new()
         {
             Dock = DockStyle.Fill, ReadOnly = true, BorderStyle = BorderStyle.None,
@@ -186,6 +199,8 @@ public partial class MailForm
             Text = "⚠ Load remote content", AccessibleName = "Load remote content", AutoSize = true, Visible = false,
             AccessibleDescription = "Load external images, stylesheets and fonts for this message. This may reveal your IP address and confirm that you opened the email."
         };
+        private readonly Button retryPreview = new() { Text = "Retry preview", AutoSize = true, Visible = false };
+        private readonly Action dismissMoveMenu;
         private readonly FlowLayoutPanel actions = new() { Dock = DockStyle.Top, AutoSize = true, WrapContents = true };
         public Button MoveButton { get; } = new() { Text = "Move...", AutoSize = true };
         private readonly ComboBox attachments = new()
@@ -210,10 +225,12 @@ public partial class MailForm
 
         public PreviewWindow(MailSummary mail, Func<CancellationToken, Task<MailContent>> load,
             IMailbox? mailbox, bool allowImages, CancellationToken token, bool serverMessage,
-            bool draft, Func<string, PreviewWindow, Task> runAction, Action dismissMoveMenu,
-            Func<string, Task> openAttachmentFile, Func<IWin32Window, Task> showProtocols,
-            Func<IWin32Window, Task> exportEmail, string contactToolTip)
+            bool draft, bool canMarkNotSpam, Func<string, PreviewWindow, Task> runAction, Action dismissMoveMenu,
+            Func<string, Task> openAttachmentFile, Func<PreviewWindow, Task> showProtocols,
+            Func<IWin32Window, Task> exportEmail, string contactToolTip,
+            Action<Form, Button, Button> configureProtocolActions)
         {
+            this.dismissMoveMenu = dismissMoveMenu;
             saveEmail = () => exportEmail(this);
             html.SaveEmailRequested += async (_, _) => await saveEmail();
             lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -242,8 +259,9 @@ public partial class MailForm
                 BorderStyle = BorderStyle.None, AutoSize = false, TabStop = false
             };
             details.SetContactToolTip(contactToolTip);
-            var protocolDetails = new Button { Text = "Details...", AutoSize = true };
-            foreach (string name in new[] { "Edit Draft", "Reply", "Reply All", "Forward", "Move", "Delete" })
+            var protocolDetails = new Button { Tag = ToolbarIcon.Info, AccessibleName = "Message details", AutoSize = true };
+            hints.SetToolTip(protocolDetails, "Message details");
+            foreach (string name in new[] { "Edit Draft", "Reply", "Reply All", "Forward", "Not spam", "Move", "Delete" })
             {
                 var button = name == "Move" ? MoveButton : new Button
                 {
@@ -251,18 +269,18 @@ public partial class MailForm
                 };
                 button.Enabled = false;
                 button.Tag = name;
-                button.Visible = name != "Edit Draft" || draft;
+                button.Visible = name switch { "Edit Draft" => draft, "Not spam" => canMarkNotSpam, _ => true };
                 button.Click += async (_, _) =>
                 {
                     // Disabling a focused button otherwise tabs into an HTML hyperlink.
                     subject.Focus();
-                    foreach (Button action in actions.Controls.OfType<Button>())
+                    foreach (Button action in actions.Controls.OfType<Button>().Where(button => button.Tag is string))
                         action.Enabled = false;
                     try { await runAction(name, this); }
                     finally
                     {
                         if (!IsDisposed)
-                            foreach (Button action in actions.Controls.OfType<Button>())
+                            foreach (Button action in actions.Controls.OfType<Button>().Where(button => button.Tag is string))
                                 action.Enabled = CanUseAction(action);
                     }
                 };
@@ -270,7 +288,13 @@ public partial class MailForm
             }
             protocolDetails.Click += async (_, _) => await showProtocols(this);
             actions.Controls.Add(protocolDetails);
+            var unsubscribe = new Button { Text = "Unsubscribe...", AutoSize = true };
+            var receipt = new Button { Text = "Send read receipt...", AutoSize = true };
+            configureProtocolActions(this, unsubscribe, receipt);
+            actions.Controls.AddRange([unsubscribe, receipt]);
             actions.Controls.Add(images);
+            actions.Controls.Add(retryPreview);
+            retryPreview.Click += async (_, _) => await DisplayBody();
             files.Controls.Add(attachments);
             files.Controls.Add(open);
             files.Controls.Add(save);
@@ -335,7 +359,7 @@ public partial class MailForm
                     await DisplayBody();
                     if (IsDisposed || loadToken.IsCancellationRequested)
                         return;
-                    foreach (Button action in actions.Controls.OfType<Button>())
+                    foreach (Button action in actions.Controls.OfType<Button>().Where(button => button.Tag is string))
                         action.Enabled = CanUseAction(action);
                     await LoadAttachmentsAsync();
                 }
@@ -524,17 +548,32 @@ public partial class MailForm
                 return;
             int attempt = ++displayAttempt;
             string fallback = content.PreviewTooLarge ? "This message body is too large to preview." :
-                string.IsNullOrWhiteSpace(content.Body) ? "No message body was available to preview." : content.Body;
+                string.IsNullOrWhiteSpace(content.Body) ? "No message body was available to preview." : MailPreviewText.Format(content.Body);
             if (string.IsNullOrEmpty(content.Html))
             {
                 body.Text = fallback;
                 return;
             }
+            retryPreview.Hide();
+            retryPreview.Enabled = false;
             if (!preserveDisplay)
                 body.Clear();
             bool loaded = await html.DisplayAsync(content, showImages, preserveDisplay: preserveDisplay);
+            if (!IsDisposed && attempt == displayAttempt && !loadToken.IsCancellationRequested && !loaded)
+            {
+                int index = Controls.GetChildIndex(html);
+                html.Dispose();
+                html = new HtmlMailPreview { Dock = DockStyle.Fill, AccessibleName = "HTML email body" };
+                html.SaveEmailRequested += async (_, _) => await saveEmail();
+                html.PreviewPointerPressed += (_, _) => dismissMoveMenu();
+                Controls.Add(html);
+                Controls.SetChildIndex(html, index);
+                loaded = await html.DisplayAsync(content, showImages);
+            }
             if (IsDisposed || attempt != displayAttempt)
                 return;
+            retryPreview.Visible = !loaded;
+            retryPreview.Enabled = true;
             if (!loaded)
                 body.Text = fallback;
             body.Visible = !loaded;

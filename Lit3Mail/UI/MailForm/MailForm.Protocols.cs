@@ -6,74 +6,127 @@ namespace Lit3Mail;
 public partial class MailForm
 {
     private int pendingProtocolActions;
-    private readonly Button messageDetails = new() { Text = "Details...", AutoSize = true, FlatStyle = FlatStyle.Flat };
+    private readonly Button messageDetails = new() { Tag = ToolbarIcon.Info, AccessibleName = "Message details", AutoSize = true, FlatStyle = FlatStyle.Flat };
 
-    private async Task ShowMessageProtocolsAsync(MailSummary mail, MailAccount? account, IWin32Window owner)
+    private async Task ShowMessageProtocolsAsync(MailSummary mail, MailAccount? account, IWin32Window owner, MailContent? content)
     {
         var details = mail.Protocols ?? new MessageProtocolDetails(null, null, [], [], false, null, null, false);
         using var dialog = new Form { Text = "Message details", StartPosition = FormStartPosition.CenterParent,
             ClientSize = new Size(760, 590), MinimumSize = new Size(500, 400) };
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, Padding = new Padding(12), ColumnCount = 1, RowCount = 0 };
+        var layout = new TableLayoutPanel
+        {
+            Dock = DockStyle.Fill, Padding = new Padding(20), ColumnCount = 1, RowCount = 2
+        };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        var information = new TextBox { Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both,
-            Dock = DockStyle.Fill, WordWrap = true, AccessibleName = "Message protocol details" };
-        var trust = new TextBox { Dock = DockStyle.Fill, AccessibleName = "Trusted receiving server identifiers" };
-        string key = account?.ConnectionKey() ?? "";
-        if (database is not null && account is not null)
-            try { trust.Text = database.LoadTrustedAuthServices(account.Id, key); } catch (Microsoft.Data.Sqlite.SqliteException) { }
-        var explain = new Label { AutoSize = true, MaximumSize = new Size(700, 0), Text =
-            "Trusted receiving-server identifiers (comma-separated). Configure only identifiers your provider documents and strips from incoming forged headers. Other reports remain unverified." };
-        var controls = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true };
-        var refresh = new Button { Text = "Load full details", AutoSize = true, Enabled = account?.Mailbox is ServerMailbox };
-        var saveTrust = new Button { Text = "Save trusted servers", AutoSize = true, Enabled = account is not null && database is not null };
-        var unsubscribe = new Button { Text = "Unsubscribe...", AutoSize = true };
-        var receipt = new Button { Text = "Send read receipt...", AutoSize = true };
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        var information = new RichTextBox
+        {
+            ReadOnly = true, BorderStyle = BorderStyle.None, Dock = DockStyle.Fill,
+            WordWrap = true, DetectUrls = false, ScrollBars = RichTextBoxScrollBars.Vertical,
+            AccessibleName = "Message protocol details", Font = new Font("Segoe UI", 10)
+        };
+        using var headingFont = new Font(information.Font, FontStyle.Bold);
+        using var sectionFont = new Font(information.Font.FontFamily, 12, FontStyle.Bold);
+        var controls = new FlowLayoutPanel
+        {
+            AutoSize = true, Dock = DockStyle.Fill, WrapContents = true, Padding = new Padding(0, 12, 0, 0)
+        };
+        var unsubscribe = new Button { Text = "Unsubscribe...", AutoSize = true,
+            Enabled = details.UnsubscribeLinks.Length > 0 };
+        var receipt = new Button { Text = "Send read receipt...", AutoSize = true,
+            Enabled = details.ReadReceiptTarget() is not null && account?.Mailbox is ServerMailbox && database is not null };
+        var downloadHtml = new Button { Text = "Download HTML...", AutoSize = true,
+            Enabled = !string.IsNullOrEmpty(content?.Html) };
+        downloadHtml.Click += async (_, _) =>
+        {
+            if (content?.Html is not { Length: > 0 } html) return;
+            using var picker = new SaveFileDialog
+            {
+                Title = "Save email HTML", Filter = "HTML files (*.html)|*.html",
+                DefaultExt = "html", AddExtension = true, RestoreDirectory = true,
+                FileName = SafeAttachmentName(mail.Subject + ".html")
+            };
+            if (picker.ShowDialog(dialog) != DialogResult.OK) return;
+            downloadHtml.Enabled = false;
+            try { await File.WriteAllTextAsync(picker.FileName, html, System.Text.Encoding.UTF8); }
+            catch (Exception error)
+            {
+                if (!dialog.IsDisposed) ThemedPopup.Show(dialog, error.Message, "Could not save email HTML");
+            }
+            finally { if (!dialog.IsDisposed) downloadHtml.Enabled = true; }
+        };
         var close = new Button { Text = "Close", AutoSize = true, DialogResult = DialogResult.Cancel };
-        controls.Controls.AddRange([refresh, saveTrust, unsubscribe, receipt, close]);
-        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100)); layout.Controls.Add(information, 0, layout.RowCount++);
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize)); layout.Controls.Add(explain, 0, layout.RowCount++);
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize)); layout.Controls.Add(trust, 0, layout.RowCount++);
-        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize)); layout.Controls.Add(controls, 0, layout.RowCount++);
-        dialog.Controls.Add(layout); dialog.CancelButton = close; ThemedPopup.ApplyTo(dialog);
-        void Render()
+        controls.Controls.AddRange([unsubscribe, receipt, downloadHtml, close]);
+        layout.Controls.Add(information, 0, 0);
+        layout.Controls.Add(controls, 0, 1);
+        dialog.Controls.Add(layout);
+        dialog.CancelButton = close;
+        ThemedPopup.ApplyTo(dialog);
+
+        void Append(string text, Font font)
         {
-            var trusted = trust.Text.Split([',',';'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
-            string authentication = details.DescribeAuthentication(trusted);
-            information.Text = "Message-ID: " + (details.MessageId ?? "Not supplied") + Environment.NewLine +
-                "Return-Path: " + (details.ReturnPath ?? "Not supplied") + Environment.NewLine + Environment.NewLine +
-                (authentication.Length == 0 ? "No authentication results supplied." : authentication) + Environment.NewLine + Environment.NewLine +
-                "Unsubscribe: " + (details.UnsubscribeLinks.Length == 0 ? "Not offered" : string.Join(Environment.NewLine, details.UnsubscribeLinks)) +
-                Environment.NewLine + "One-click advertised: " + (details.OneClick ? "Yes (DKIM verification required before sending)" : "No") +
-                Environment.NewLine + "Read receipt requested: " + (details.ReceiptTo ?? "No") + Environment.NewLine +
-                (details.DeliveryReport ?? "") + Environment.NewLine + Environment.NewLine +
-                "Names and companies in contacts are sender-supplied header details, not verified identities.";
-            unsubscribe.Enabled = details.UnsubscribeLinks.Length > 0;
-            receipt.Enabled = details.ReadReceiptTarget() is not null && account?.Mailbox is ServerMailbox && database is not null;
-            information.Select(0, 0);
+            information.SelectionFont = font;
+            information.AppendText(text + Environment.NewLine);
         }
-        Render();
-        saveTrust.Click += (_, _) =>
+        void Section(string title)
         {
-            try
-            {
-                database!.SaveTrustedAuthServices(account!.Id, key, trust.Text);
-                Render();
-            }
-            catch (Microsoft.Data.Sqlite.SqliteException) { ThemedPopup.Show(dialog, "Could not save trusted server settings.", Text); }
-        };
-        refresh.Click += async (_, _) =>
+            if (information.TextLength > 0) Append("", information.Font);
+            Append(title, sectionFont);
+            Append("", information.Font);
+        }
+        void Field(string label, string value)
         {
-            refresh.Enabled = false;
-            try
+            Append(label, headingFont);
+            Append(value, information.Font);
+            Append("", information.Font);
+        }
+
+        Section("Message information");
+        Field("Message ID", details.MessageId ?? "Not supplied");
+        Field("Return address (Return-Path)", details.ReturnPath ?? "Not supplied");
+        Section("Authentication");
+        Append("These results are reported by email headers and have not been verified by Lit3Mail.", information.Font);
+        Append("", information.Font);
+        foreach (string report in details.AuthenticationResults)
+        {
+            if (MessageProtocolDetails.TryParseAuthentication(report, out var parsed))
             {
-                details = await ((ServerMailbox)account!.Mailbox!).LoadProtocolDetailsAsync(mail.Id, mailboxLifetime.Token);
-                if (!dialog.IsDisposed) Render();
+                Append("Unverified report · " + parsed!.AuthenticationServiceIdentifier, headingFont);
+                foreach (var result in parsed.Results)
+                    Append($"    {result.Method.ToUpperInvariant()}: {result.Result}", information.Font);
             }
-            catch (Exception error) { if (!dialog.IsDisposed) ThemedPopup.Show(dialog, error.Message, "Message details"); }
-            finally { if (!dialog.IsDisposed) refresh.Enabled = true; }
-        };
+            else Field("Unverified report (malformed header)", report);
+            Append("", information.Font);
+        }
+        if (details.AuthenticationResults.Length == 0)
+            Append("No authentication results supplied.", information.Font);
+        Section("Subscriptions & receipts");
+        Field("Unsubscribe", details.UnsubscribeLinks.Length == 0 ? "Not offered" :
+            string.Join(Environment.NewLine, details.UnsubscribeLinks));
+        Field("One-click unsubscribe advertised", details.OneClick ? "Yes — DKIM verification is required before sending." : "No");
+        Field("Read receipt requested", details.ReceiptTo ?? "No");
+        if (!string.IsNullOrWhiteSpace(details.DeliveryReport))
+        {
+            Section("Delivery & receipt report");
+            Append(details.DeliveryReport, information.Font);
+        }
+        Section("About sender information");
+        Append("Names and companies in contacts are supplied by the sender and are not verified identities.", information.Font);
+        information.Select(0, 0);
+        information.ScrollToCaret();
+        BindMessageProtocolActions(dialog, mail, account, () => details, unsubscribe, receipt);
+        await Task.Yield();
+        if (!IsDisposed) dialog.ShowDialog(owner);
+    }
+
+    private void BindMessageProtocolActions(Form dialog, MailSummary mail, MailAccount? account,
+        Func<MessageProtocolDetails> getDetails, Button unsubscribe, Button receipt, bool closeOnMailto = true)
+    {
+        string key = account?.ConnectionKey() ?? "";
         unsubscribe.Click += async (_, _) =>
         {
+            var details = getDetails();
             string? target = details.UnsubscribeLinks.FirstOrDefault(link => link.StartsWith("https:", StringComparison.OrdinalIgnoreCase))
                 ?? details.UnsubscribeLinks.FirstOrDefault();
             if (target is null) return;
@@ -87,13 +140,14 @@ public partial class MailForm
                 {
                     if (account?.Mailbox is not ServerMailbox server) throw new InvalidOperationException("One-click verification requires the original message on its server.");
                     var verified = await server.VerifyOneClickUnsubscribeAsync(mail.Id, mailboxLifetime.Token);
-                    if (!verified.OriginalString.Equals(target, StringComparison.Ordinal)) throw new InvalidOperationException("The unsubscribe address changed. Reload message details first.");
+                    if (!verified.OriginalString.Equals(target, StringComparison.Ordinal)) throw new InvalidOperationException("The unsubscribe address changed. Close and reopen the message before trying again.");
                     await ListUnsubscribe.SendOneClickAsync(verified, mailboxLifetime.Token);
                     if (!dialog.IsDisposed) ThemedPopup.Show(dialog, "The unsubscribe request was accepted.", "Unsubscribe");
                 }
                 else if (target.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase))
                 {
-                    dialog.Close(); OpenMailto(target);
+                    if (closeOnMailto) dialog.Close();
+                    OpenMailto(target);
                 }
                 else { using var process = Process.Start(new ProcessStartInfo(target) { UseShellExecute = true }); }
             }
@@ -102,6 +156,7 @@ public partial class MailForm
         };
         receipt.Click += async (_, _) =>
         {
+            var details = getDetails();
             if (account?.Mailbox is not ServerMailbox server || database is null || details.ReadReceiptTarget() is not { } target) return;
             string identity = details.MessageId ?? mail.Id.ToString();
             bool claimed = false, handedOff = false, uncertain = false;
@@ -149,7 +204,5 @@ public partial class MailForm
                 if (!dialog.IsDisposed && !handedOff && !uncertain) receipt.Enabled = true;
             }
         };
-        await Task.Yield();
-        if (!IsDisposed) dialog.ShowDialog(owner);
     }
 }

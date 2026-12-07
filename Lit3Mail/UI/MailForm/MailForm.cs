@@ -103,7 +103,8 @@ public partial class MailForm : Form, IMessageFilter
         Dock = DockStyle.Right, Width = 28, FlatStyle = FlatStyle.Flat,
         UseVisualStyleBackColor = false, Margin = Padding.Empty
     };
-    private readonly Button findSentBySubject = new()
+    private ToolTip? subjectSearchHints;
+    private readonly Button findRelatedBySubject = new()
     {
         AccessibleName = "Find sent emails with this subject", Tag = ToolbarIcon.Send,
         Dock = DockStyle.Right, Width = 28, FlatStyle = FlatStyle.Flat,
@@ -394,13 +395,14 @@ public partial class MailForm : Form, IMessageFilter
             offlineIndicator.MaximumSize = new Size(mailPane.Panel1.ClientSize.Width, 0);
         mailPane.Panel1.Controls.Add(composeOperationBar);
         messageSelectionBar.Controls.Add(messageSelectionCount);
-        messageSelectionBar.Controls.Add(findSentBySubject);
+        messageSelectionBar.Controls.Add(findRelatedBySubject);
         messageSelectionBar.Controls.Add(popOutPreview);
         messageSelectionBar.Controls.Add(toggleMessageList);
         hints.SetToolTip(popOutPreview, "Open email in a new window");
         popOutPreview.Click += (_, _) => PopOutPreview();
-        hints.SetToolTip(findSentBySubject, "Search Sent for this email's subject");
-        findSentBySubject.Click += (_, _) => OpenSentSubjectSearch();
+        subjectSearchHints = hints;
+        hints.SetToolTip(findRelatedBySubject, "Search Sent for this email's subject");
+        findRelatedBySubject.Click += (_, _) => OpenRelatedSubjectSearch();
         mailPane.Panel1.Controls.Add(selectionStatusHost);
         messages.SelectionChanged += (_, _) =>
             UpdateMessageSelectionCount();
@@ -432,20 +434,30 @@ public partial class MailForm : Form, IMessageFilter
             Anchor = AnchorStyles.Right, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
             WrapContents = false, Margin = Padding.Empty
         };
+        hints.SetToolTip(messageDetails, "Message details");
         previewActions.Controls.Add(messageDetails);
         messageDetails.Click += async (_, _) =>
         {
-            if (PreviewMessage is { } mail) await ShowMessageProtocolsAsync(mail, SelectedFolder?.Account, this);
+            if (PreviewMessage is { } mail) await ShowMessageProtocolsAsync(mail, SelectedFolder?.Account, this, previewContent);
         };
         previewActions.Controls.Add(editDraft);
         previewActions.Controls.Add(reply);
         previewActions.Controls.Add(replyAll);
         previewActions.Controls.Add(forward);
         previewActions.Controls.Add(deleteActionSeparator);
+        previewActions.Controls.Add(notSpam);
+        hints.SetToolTip(notSpam, "Mark selected messages as not spam and move them to Inbox");
+        notSpam.Click += async (_, _) => await MarkSelectedNotSpamAsync();
         previewActions.Controls.Add(moveMail);
         previewActions.Controls.Add(deleteMail);
         previewActions.Controls.Add(imageActionSeparator);
         previewActions.Controls.Add(showImages);
+        previewActions.Controls.Add(retryPreview);
+        retryPreview.Click += async (_, _) =>
+        {
+            if (PreviewMessage is { } mail && previewContent is { Html.Length: > 0 } content)
+                await DisplayHtmlBodyAsync(content, previewRequest, ShouldShowRemoteContent(mail.Id));
+        };
         showImages.Click += (_, _) =>
         {
             if (PreviewMessage is not { } mail || previewContent is not { Html.Length: > 0 } content)
@@ -955,7 +967,7 @@ public partial class MailForm : Form, IMessageFilter
         selectionStatusHost.BackColor = messageSelectionBar.BackColor = messageSelectionCount.BackColor = surface;
         StyleButton(toggleMessageList, chrome, ink, border, selectedBackground, autoSize: false);
         StyleButton(popOutPreview, chrome, ink, border, selectedBackground, autoSize: false);
-        StyleButton(findSentBySubject, chrome, ink, border, selectedBackground, autoSize: false);
+        StyleButton(findRelatedBySubject, chrome, ink, border, selectedBackground, autoSize: false);
         toggleMessageList.TextAlign = ContentAlignment.MiddleCenter;
         batchBar.BackColor = batchStatus.BackColor = surface;
         composeOperationBar.BackColor = composeOperationStatus.BackColor = surface;
@@ -979,7 +991,7 @@ public partial class MailForm : Form, IMessageFilter
             field.ForeColor = ink;
         }
         foreach (var button in new[] { newEmail, checkMail, localDrafts, settings, openEml, updateNotice, backToMail, addAccount, backFromCompose,
-            sendMail, saveDraft, attachFiles, editDraft, messageDetails, reply, replyAll, forward, moveMail, deleteMail, showImages, showComposeQuoteImages }.Concat(composeActionCopies))
+            sendMail, saveDraft, attachFiles, editDraft, messageDetails, reply, replyAll, forward, notSpam, moveMail, deleteMail, showImages, retryPreview, showComposeQuoteImages }.Concat(composeActionCopies))
         {
             StyleButton(button, chrome, ink, border, selectedBackground);
         }
@@ -1024,9 +1036,9 @@ public partial class MailForm : Form, IMessageFilter
         folders.Invalidate();
     }
 
-    private void OpenSentSubjectSearch()
+    private void OpenRelatedSubjectSearch()
     {
-        if (SelectedFolder is not { Folder: "Inbox" } source || openedEml is not null ||
+        if (SelectedFolder is not { Folder: "Inbox" or "Sent" } source || openedEml is not null ||
             SelectedMessage is not { } message || string.IsNullOrWhiteSpace(message.Subject))
             return;
         suppressSearchReload = true;
@@ -1035,7 +1047,7 @@ public partial class MailForm : Form, IMessageFilter
         if (mailPane.Panel1Collapsed)
             toggleMessageList.PerformClick();
         preserveSearchOnFolderChange = true;
-        try { SelectFolder(source.Account, "Sent"); }
+        try { SelectFolder(source.Account, source.Folder == "Inbox" ? "Sent" : "Inbox"); }
         finally { preserveSearchOnFolderChange = false; }
         search.Focus();
     }
@@ -1057,7 +1069,7 @@ public partial class MailForm : Form, IMessageFilter
         button.FlatStyle = FlatStyle.Flat;
         button.BackColor = background;
         button.ForeColor = ink;
-        button.FlatAppearance.BorderSize = button == findSentBySubject || button == popOutPreview ||
+        button.FlatAppearance.BorderSize = button == findRelatedBySubject || button == popOutPreview ||
             button == toggleMessageList ? 0 : 1;
         button.FlatAppearance.BorderColor = border;
         button.FlatAppearance.MouseOverBackColor = hover;
@@ -1068,6 +1080,8 @@ public partial class MailForm : Form, IMessageFilter
 
     private static int ButtonLabelWidth(ButtonBase button)
     {
+        if (button.Tag is ToolbarIcon.Info)
+            return (int)Math.Ceiling(36 * button.DeviceDpi / 96f);
         if (button.Text.Length == 0)
             return 0;
 
@@ -1081,7 +1095,8 @@ public partial class MailForm : Form, IMessageFilter
     {
         if (sender is ButtonBase button)
         {
-            if (button == findSentBySubject || button == popOutPreview || button == toggleMessageList)
+            if (button == findRelatedBySubject || button == popOutPreview || button == toggleMessageList ||
+                button.Tag is ToolbarIcon.Info)
             {
                 int controlWidth = LogicalToDeviceUnits(36);
                 button.MinimumSize = new Size(controlWidth, button.MinimumSize.Height);
@@ -1112,7 +1127,7 @@ public partial class MailForm : Form, IMessageFilter
         using var fill = new SolidBrush(background);
         using var border = new Pen(appearance.BorderColor);
         e.Graphics.FillRectangle(fill, bounds);
-        if (button == findSentBySubject || button == popOutPreview || button == toggleMessageList)
+        if (button == findRelatedBySubject || button == popOutPreview || button == toggleMessageList)
         {
             // Each shared edge is drawn only by the button on its right.
             e.Graphics.DrawLine(border, 0, 0, bounds.Width - 1, 0);
@@ -1165,7 +1180,7 @@ public partial class MailForm : Form, IMessageFilter
             ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(bounds, -4, -4), ink, background);
     }
 
-    private enum ToolbarIcon { Palette, NumberedList, BulletedList, Back, Send, Save, PaperClip, PopOut }
+    private enum ToolbarIcon { Palette, NumberedList, BulletedList, Back, Send, Save, PaperClip, PopOut, Info }
 
     private static void DrawToolbarIcon(Graphics graphics, Rectangle bounds, Color ink, ToolbarIcon icon)
     {
@@ -1178,7 +1193,15 @@ public partial class MailForm : Form, IMessageFilter
             graphics.ScaleTransform(scale, scale);
             graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
             using var pen = new Pen(ink, 1.1f);
-            if (icon == ToolbarIcon.PopOut)
+            if (icon == ToolbarIcon.Info)
+            {
+                graphics.DrawEllipse(pen, 1, 1, 14, 14);
+                using var dot = new SolidBrush(ink);
+                graphics.FillEllipse(dot, 7.2f, 4, 1.6f, 1.6f);
+                graphics.DrawLine(pen, 8, 7, 8, 12);
+                graphics.DrawLine(pen, 6.5f, 12, 9.5f, 12);
+            }
+            else if (icon == ToolbarIcon.PopOut)
             {
                 graphics.DrawLines(pen, [new Point(7, 3), new Point(2, 3), new Point(2, 14),
                     new Point(13, 14), new Point(13, 9)]);
@@ -2294,6 +2317,7 @@ public partial class MailForm : Form, IMessageFilter
         ResetPreviewAttachments();
         int request = ++previewRequest;
         previewContent = null;
+        retryPreview.Hide();
         previewRemoteContentFailed = false;
         htmlPreview?.ClearDisplay();
         editDraft.Hide();
@@ -2436,6 +2460,7 @@ public partial class MailForm : Form, IMessageFilter
     {
         var previous = previewContent;
         previewContent = content;
+        retryPreview.Hide();
         bool showImagesForMessage = ShouldShowRemoteContent(mail.Id);
         if (string.IsNullOrEmpty(content.Html))
         {
@@ -2465,32 +2490,26 @@ public partial class MailForm : Form, IMessageFilter
             return;
         }
 
-        if (htmlPreview is null)
-        {
-            htmlPreview = new HtmlMailPreview
-            {
-                Dock = DockStyle.Fill, Visible = false, AccessibleName = "HTML email body"
-            };
-            htmlPreview.SaveEmailRequested += async (_, _) => await ExportMessagesAsync(true);
-            htmlPreview.PreviewPointerPressed += (_, _) => CloseMoveMenu();
-            htmlPreview.ApplyScrollbarTheme(darkTitleBar);
-            htmlPreview.KeyDown += (_, e) =>
-            {
-                if (e.KeyData != Keys.Delete)
-                    return;
-                e.SuppressKeyPress = true;
-                this.PostIfHandleAvailable(() => _ = DeleteSelectedMessages());
-            };
-            preview.Controls.Add(htmlPreview);
-            preview.Controls.SetChildIndex(htmlPreview, preview.Controls.GetChildIndex(previewBody));
-        }
-        if (!preserveDisplay || !htmlPreview.Visible)
+        retryPreview.Hide();
+        retryPreview.Enabled = false;
+        EnsureHtmlPreview();
+        if (!preserveDisplay || !htmlPreview!.Visible)
             SetPreviewBody("Loading mail...", italic: true);
-        bool loaded = await htmlPreview.DisplayAsync(content, showRemoteImages, preserveDisplay: preserveDisplay);
+        bool loaded = await htmlPreview!.DisplayAsync(content, showRemoteImages, preserveDisplay: preserveDisplay);
+        if (!IsDisposed && request == previewRequest && attempt == htmlDisplayAttempt && !loaded)
+        {
+            // Recreate the browser control once to recover initialization or renderer failures.
+            htmlPreview.Dispose();
+            htmlPreview = null;
+            EnsureHtmlPreview();
+            loaded = await htmlPreview!.DisplayAsync(content, showRemoteImages);
+        }
         if (IsDisposed || request != previewRequest || attempt != htmlDisplayAttempt ||
             previewContent is not { Html.Length: > 0 } currentContent)
             return;
 
+        retryPreview.Visible = !loaded;
+        retryPreview.Enabled = true;
         if (loaded)
             previewBody.Hide();
         else
@@ -2507,6 +2526,29 @@ public partial class MailForm : Form, IMessageFilter
         }
     }
 
+    private readonly Button retryPreview = new() { Text = "Retry preview", AutoSize = true, Visible = false };
+
+    private void EnsureHtmlPreview()
+    {
+        if (htmlPreview is not null) return;
+        htmlPreview = new HtmlMailPreview
+        {
+            Dock = DockStyle.Fill, Visible = false, AccessibleName = "HTML email body"
+        };
+        htmlPreview.SaveEmailRequested += async (_, _) => await ExportMessagesAsync(true);
+        htmlPreview.PreviewPointerPressed += (_, _) => CloseMoveMenu();
+        htmlPreview.ApplyScrollbarTheme(darkTitleBar);
+        htmlPreview.KeyDown += (_, e) =>
+        {
+            if (e.KeyData != Keys.Delete)
+                return;
+            e.SuppressKeyPress = true;
+            this.PostIfHandleAvailable(() => _ = DeleteSelectedMessages());
+        };
+        preview.Controls.Add(htmlPreview);
+        preview.Controls.SetChildIndex(htmlPreview, preview.Controls.GetChildIndex(previewBody));
+    }
+
     private void SetPreviewBody(string text, bool italic = false)
     {
         htmlPreview?.ClearDisplay();
@@ -2514,7 +2556,7 @@ public partial class MailForm : Form, IMessageFilter
         previewBody.Clear();
         using var italicFont = italic ? new Font(previewBody.Font, previewBody.Font.Style | FontStyle.Italic) : null;
         previewBody.SelectionFont = italicFont ?? previewBody.Font;
-        previewBody.SelectedText = text;
+        previewBody.SelectedText = MailPreviewText.Format(text);
         previewBody.Select(0, 0);
     }
 

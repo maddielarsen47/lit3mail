@@ -55,6 +55,12 @@ internal static partial class Program
                 Task.Run(() => CheckProtocolStandards(Path.Combine(root, "review-protocols"))).GetAwaiter().GetResult();
                 return 0;
             }
+            if (args is ["--support-check"])
+            {
+                CheckDiagnostics(Path.Combine(root, "support"));
+                Task.Run(CheckConnectionDiagnostics).GetAwaiter().GetResult();
+                return 0;
+            }
             if (args is ["--protocol-ui-check"])
             {
                 CheckProtocolCompose(Path.Combine(root, "protocol-compose"));
@@ -134,6 +140,11 @@ internal static partial class Program
             if (args is ["--dialog-check"])
             {
                 CheckDialogStyling();
+                return 0;
+            }
+            if (args is ["--preview-recovery-check"])
+            {
+                CheckPreviewRecovery();
                 return 0;
             }
             if (args is ["--preview-check"])
@@ -687,6 +698,7 @@ internal static partial class Program
         Sql(path, "DROP TABLE protocol_actions");
         Sql(path, "ALTER TABLE known_addresses DROP COLUMN name");
         Sql(path, "ALTER TABLE known_addresses DROP COLUMN company");
+        Sql(path, "ALTER TABLE accounts DROP COLUMN sender_name");
         Sql(path, "PRAGMA user_version=21");
         SqliteConnection.ClearAllPools();
         store.LoadAccounts();
@@ -1608,10 +1620,11 @@ internal static partial class Program
             Sql(path, "DROP TABLE protocol_actions");
             Sql(path, "ALTER TABLE known_addresses DROP COLUMN name");
             Sql(path, "ALTER TABLE known_addresses DROP COLUMN company");
+            Sql(path, "ALTER TABLE accounts DROP COLUMN sender_name");
             Sql(path, "PRAGMA user_version=20");
             SqliteConnection.ClearAllPools();
             database.LoadAccounts();
-            Check(Sql(path, "PRAGMA user_version") == 24, "older database upgrades automatically");
+            Check(Sql(path, "PRAGMA user_version") == 25, "older database upgrades automatically");
             CheckLeaseProbe(path, expected: 10);
             File.WriteAllText(path + ".bak", "existing backup");
             File.WriteAllText(path + ".bak.1", "another backup");
@@ -1623,7 +1636,7 @@ internal static partial class Program
             // The lease must remain held even when the original database no longer exists.
             CheckLeaseProbe(path, expected: 10);
             database.LoadAccounts();
-            Check(Sql(path, "PRAGMA user_version") == 24, "fresh database opens while the recovery lease remains held");
+            Check(Sql(path, "PRAGMA user_version") == 25, "fresh database opens while the recovery lease remains held");
         }
         CheckLeaseProbe(path, expected: 0);
 
