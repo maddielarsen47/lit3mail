@@ -122,6 +122,20 @@ internal static class MailSearch
         return query;
     }
 
+    internal static string RelatedSubject(string subject)
+    {
+        subject = subject.Trim();
+        while (true)
+        {
+            if (subject.StartsWith("Re:", StringComparison.OrdinalIgnoreCase))
+                subject = subject[3..].TrimStart();
+            else if (subject.StartsWith("Fwd:", StringComparison.OrdinalIgnoreCase))
+                subject = subject[4..].TrimStart();
+            else
+                return subject;
+        }
+    }
+
     internal static string Quote(string value) => "\"" + value.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
 
     internal static string ToggleExact(string input)

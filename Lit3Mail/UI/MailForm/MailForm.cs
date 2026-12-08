@@ -1041,8 +1041,11 @@ public partial class MailForm : Form, IMessageFilter
         if (SelectedFolder is not { Folder: "Inbox" or "Sent" } source || openedEml is not null ||
             SelectedMessage is not { } message || string.IsNullOrWhiteSpace(message.Subject))
             return;
+        string subject = MailSearch.RelatedSubject(message.Subject);
+        if (subject.Length == 0)
+            return;
         suppressSearchReload = true;
-        try { search.Text = "subject:" + MailSearch.Quote(message.Subject.Trim()); }
+        try { search.Text = "subject:" + MailSearch.Quote(subject); }
         finally { suppressSearchReload = false; }
         if (mailPane.Panel1Collapsed)
             toggleMessageList.PerformClick();

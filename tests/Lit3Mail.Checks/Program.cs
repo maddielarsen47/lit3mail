@@ -33,6 +33,17 @@ internal static partial class Program
         string root = Directory.CreateTempSubdirectory("Lit3Mail-checks-").FullName;
         try
         {
+            if (args is ["--quote-header-check"])
+            {
+                CheckQuoteHeaderFont();
+                return 0;
+            }
+            if (args is ["--search-check"])
+            {
+                CheckExactSearch();
+                CheckSearchFilters(Path.Combine(root, "search-filters"));
+                return 0;
+            }
             if (args is ["--automatic-draft-check"])
             {
                 CheckAutomaticDrafts(Path.Combine(root, "automatic-drafts"));
@@ -924,9 +935,15 @@ internal static partial class Program
             !MailSearch.Parse("subject:\"unfinished").Valid && MailSearch.Parse("date:2024-02-29").Valid,
             "Invalid dates, reversed ranges and incomplete quotes are rejected safely");
         const string subject = "Re: \"Quoted subject\" and \\ folder";
-        var shortcut = MailSearch.Parse("subject:" + MailSearch.Quote(subject));
-        Check(shortcut.Terms.Single() == new MailSearch.Term("subject", subject, true),
+        var shortcut = MailSearch.Parse("subject:" + MailSearch.Quote(MailSearch.RelatedSubject(subject)));
+        Check(shortcut.Terms.Single() == new MailSearch.Term("subject", "\"Quoted subject\" and \\ folder", true),
             "Sent shortcut safely quotes subjects containing quotes and backslashes");
+        Check(MailSearch.RelatedSubject("  rE: FWD: Re: Project update  ") == "Project update",
+            "Related subject shortcut removes repeated reply and forward prefixes regardless of case");
+        Check(MailSearch.RelatedSubject("Project Re: Fwd: update") == "Project Re: Fwd: update",
+            "Related subject shortcut preserves prefix text within the subject");
+        Check(MailSearch.RelatedSubject("Re: Fwd: ") == "",
+            "Prefix-only subjects do not produce a search phrase");
         var toggled = MailSearch.Parse(MailSearch.ToggleExact("subject:\"Project update\" date:2026-11-01..2026-11-30"));
         Check(toggled.Valid && toggled.Terms.All(term => term.Field == "subject") && toggled.Dates.Count == 1,
             "Exact toggle preserves field scope and date ranges");
@@ -951,13 +968,13 @@ internal static partial class Program
     {
         const string header = "--- Original Message ---\nFrom: sender@example.test\nTo: reader@example.test\nBCC: private@example.test\nDate: 1 Dec 2026\nSubject: Original\n\n";
         var quote = ComposeHtmlQuote.Create(header, new MailContent("Original body", Html: "<p style='font-size:18pt'>Original body</p>"), false);
-        Check(quote.Html.Contains("font-size:10pt !important") && quote.Html.Contains("font-size:18pt"),
-            "Original-message headers use 10pt without changing the original body formatting");
+        Check(quote.Html.Contains("font-size:12pt !important") && quote.Html.Contains("font-size:18pt"),
+            "Original-message headers use 12pt without changing the original body formatting");
         var oldQuote = new ComposeHtmlQuote(header + "Original body", "<div><p>" + header.Replace("\n", "<br>") + "</p><div>Original body</div></div>", []);
-        Check(oldQuote.HtmlForPreview().Contains("font-size:10pt !important"), "Previously saved quote headers also preview at 10pt");
+        Check(oldQuote.HtmlForPreview().Contains("font-size:12pt !important"), "Previously saved quote headers also preview at 12pt");
         var outgoing = quote.WithReply(new MailContent("Reply", Html: "<p>Reply</p>"));
-        Check(outgoing.Html!.Contains("font-size:10pt") && !outgoing.Html.Contains("private@example.test"),
-            "Sending a styled quote preserves 10pt headers and still removes quoted BCC recipients");
+        Check(outgoing.Html!.Contains("font-size:12pt") && !outgoing.Html.Contains("private@example.test"),
+            "Sending a styled quote preserves 12pt headers and still removes quoted BCC recipients");
     }
 
     private static async Task CheckRefreshDeadline()

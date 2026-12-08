@@ -15,7 +15,7 @@ internal sealed record ComposeHtmlQuote(string Body, string Html, InlineMailImag
     private const string QuoteStart = "<div class=\"" + QuoteClass + "\">";
     private const string DocumentEnd = "</div></body></html>";
     private const string DraftMarker = "<!--lit3mail-quote:";
-    private const string HeaderParagraph = "<p style=\"font-family:'Segoe UI',sans-serif;font-size:10pt !important;\">";
+    private const string HeaderParagraph = "<p style=\"font-family:'Segoe UI',sans-serif;font-size:12pt !important;\">";
     internal const string OriginalHeader = "--- Original Message ---";
     private static readonly HashSet<string> LayoutTags = new(StringComparer.Ordinal)
     {

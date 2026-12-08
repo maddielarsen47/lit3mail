@@ -9,10 +9,10 @@ public partial class MailForm
         AccessibleName = "From", Dock = DockStyle.Top, DropDownStyle = ComboBoxStyle.DropDownList,
         FlatStyle = FlatStyle.Flat
     };
-    private readonly TextBox composeTo = new() { AccessibleName = "To", Dock = DockStyle.Fill };
-    private readonly TextBox composeCc = new() { AccessibleName = "Cc", Dock = DockStyle.Fill };
-    private readonly TextBox composeBcc = new() { AccessibleName = "Bcc", Dock = DockStyle.Fill };
-    private readonly TextBox composeReplyTo = new() { AccessibleName = "Reply-To", Dock = DockStyle.Fill };
+    private readonly EmailAddressTextBox composeTo = new() { AccessibleName = "To", Dock = DockStyle.Fill };
+    private readonly EmailAddressTextBox composeCc = new() { AccessibleName = "Cc", Dock = DockStyle.Fill };
+    private readonly EmailAddressTextBox composeBcc = new() { AccessibleName = "Bcc", Dock = DockStyle.Fill };
+    private readonly EmailAddressTextBox composeReplyTo = new() { AccessibleName = "Reply-To", Dock = DockStyle.Fill };
     private readonly TextBox composeSubject = new() { AccessibleName = "Subject", Dock = DockStyle.Fill };
     private readonly CheckBox requestDelivery = new() { Text = "Request delivery notification", AutoSize = true };
     private readonly CheckBox requestReadReceipt = new() { Text = "Request read receipt", AutoSize = true };
@@ -36,7 +36,7 @@ public partial class MailForm
     {
         AccessibleName = "Message", Dock = DockStyle.Fill, Multiline = true, AcceptsTab = false,
         ScrollBars = RichTextBoxScrollBars.Vertical, HideSelection = false, DetectUrls = false,
-        Font = new Font("Segoe UI", 10), ForeColor = Color.Black, BackColor = Color.White, BulletIndent = 16
+        Font = new Font("Segoe UI", 12), ForeColor = Color.Black, BackColor = Color.White, BulletIndent = 16
     };
     private readonly FlowLayoutPanel composeFormatting = new()
     {
