@@ -4,10 +4,25 @@ namespace Lit3Mail;
 
 internal sealed record MailContact(string Address, string Name = "", string Company = "", string Source = "Email header (unverified)", long ObservedAt = 0)
 {
-    public override string ToString() => string.Join(" · ", new[] { Address, Name, Company }
-        .Where(value => !string.IsNullOrWhiteSpace(value)).Distinct(StringComparer.OrdinalIgnoreCase));
+    public override string ToString()
+    {
+        string name = CleanDisplayText(Name), company = CleanDisplayText(Company);
+        if (name.Equals(Address, StringComparison.OrdinalIgnoreCase)) name = "";
+        string identity = name.Length > 0 ? $"{name} <{Address}>" : Address;
+        return company.Length > 0 && !company.Equals(name, StringComparison.OrdinalIgnoreCase) &&
+            !company.Equals(Address, StringComparison.OrdinalIgnoreCase) ? $"{identity} — {company}" : identity;
+    }
 
-    public string Hint => ToString() + (Name.Length > 0 || Company.Length > 0 ? Environment.NewLine + Source : "");
+    public string Hint => ToString();
+
+    internal static string CleanDisplayText(string value)
+    {
+        string text = System.Text.RegularExpressions.Regex.Replace(value, @"\s+", " ").Trim();
+        while (text.Length >= 2 && ((text[0] == '"' && text[^1] == '"') ||
+            (text[0] == '\'' && text[^1] == '\'')))
+            text = text[1..^1].Trim();
+        return text;
+    }
 
     internal static IEnumerable<MailContact> Parse(string list)
     {

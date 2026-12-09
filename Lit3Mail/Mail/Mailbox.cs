@@ -66,8 +66,7 @@ internal sealed record MailSummary(Guid Id, string Folder, bool Read, bool Star,
             string name = !string.IsNullOrWhiteSpace(contact.Name) ? contact.Name :
                 Contacts?.FirstOrDefault(item => item.Address.Equals(contact.Address, StringComparison.OrdinalIgnoreCase) &&
                     !string.IsNullOrWhiteSpace(item.Name))?.Name ?? "";
-            name = name.Replace('\r', ' ').Replace('\n', ' ').Trim();
-            return name.Length == 0 ? contact.Address : $"{name} <{contact.Address}>";
+            return new MailContact(contact.Address, name).ToString();
         }));
     }
 

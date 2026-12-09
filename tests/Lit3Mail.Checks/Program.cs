@@ -33,6 +33,24 @@ internal static partial class Program
         string root = Directory.CreateTempSubdirectory("Lit3Mail-checks-").FullName;
         try
         {
+            if (args is ["--contact-display-check"])
+            {
+                var contact = new MailContact("jane@example.test", "  \"Jane\r\n Smith\"  ", "Example Company",
+                    "Name: Email header (unverified); company: Previously saved contact (source unverified)");
+                Check(contact.Hint == "Jane Smith <jane@example.test> — Example Company",
+                    "Contact hints show clean names and companies without internal provenance");
+                Check(new MailContact("jane@example.test", "'jane@example.test'").Hint == "jane@example.test",
+                    "Address-only names are not repeated");
+                Check(MailContact.CleanDisplayText("'FPEO' via EDI Summer Reign (Ontario)") ==
+                    "'FPEO' via EDI Summer Reign (Ontario)", "Meaningful name text and internal quotes are retained");
+                var summary = new MailSummary(Guid.NewGuid(), "Inbox", true, false, false, "Test", "", DateTime.Now,
+                    contact.Address, "", "", "", Contacts: [contact]);
+                Check(summary.QuoteAddresses(contact.Address) == "Jane Smith <jane@example.test>",
+                    "Quote headers use the same cleaned names without company or source text");
+                Check(contact.Name.Contains('\r') && contact.Source.StartsWith("Name:"),
+                    "Display cleanup preserves original metadata");
+                return 0;
+            }
             if (args is ["--folder-selection-check"])
             {
                 CheckFolderSelections(Path.Combine(root, "folder-selection"));
