@@ -1006,13 +1006,43 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
         await flagUpdateGate.WaitAsync(token);
         try
         {
-            await UpdateFlagsCoreAsync(folderName, id, read, star, token);
+            await RetryFlagUpdateAsync(() => UpdateFlagsCoreAsync(folderName, id, read, star, token), token);
         }
         finally
         {
             flagUpdateGate.Release();
         }
     }
+
+    internal static async Task RetryFlagUpdateAsync(Func<Task> update, CancellationToken token)
+    {
+        // Setting/clearing these flags is idempotent, even if the server applied
+        // the previous request before the connection dropped. Each attempt opens
+        // a fresh connection; retain the account gate to avoid a reconnect storm.
+        for (int attempt = 0; ; attempt++)
+        {
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                await update();
+                return;
+            }
+            catch (Exception error) when (attempt < 2 && !token.IsCancellationRequested && IsTemporaryFlagFailure(error))
+            {
+                await Task.Delay(attempt == 0 ? 500 : 1500, token);
+            }
+        }
+    }
+
+    private static bool IsTemporaryFlagFailure(Exception error) => error switch
+    {
+        AuthenticationException or SslHandshakeException => false,
+        IOException or System.Net.Sockets.SocketException or TimeoutException or
+            ProtocolException or ServiceNotConnectedException => true,
+        // MailKit can report its own connection timeout as cancellation.
+        OperationCanceledException => true,
+        _ => false
+    };
 
     private async Task UpdateFlagsCoreAsync(string folderName, Guid id, bool? read, bool? star, CancellationToken token)
     {

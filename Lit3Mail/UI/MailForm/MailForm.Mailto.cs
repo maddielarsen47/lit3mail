@@ -19,14 +19,6 @@ public partial class MailForm
     {
         if (backgroundShutdown || pendingMailto.Count == 0)
             return;
-        if (FocusComposeWindow() || composeSession.OperationPending)
-        {
-            if (composeWindow is { } current && pendingMailto.Count == 1)
-                current.Disposed += (_, _) => this.PostIfHandleAvailable(OpenPendingMailto);
-            ThemedPopup.Show(ComposeDialogOwner, "An email link is waiting. Finish or close the current draft to open it.",
-                Text, MessageBoxButtons.OK, MessageBoxIcon.Information);
-            return;
-        }
         var account = SelectedFolder?.Account ?? accounts.FirstOrDefault();
         if (account is null)
         {
@@ -35,21 +27,22 @@ public partial class MailForm
             pendingMailto.Clear();
             return;
         }
-        var request = pendingMailto.Dequeue();
-        PopulateSenders(account);
-        (composeTo.Text, composeCc.Text, composeBcc.Text, composeSubject.Text) = ("", "", "", "");
-        SetComposeBody(account);
-        OpenCompose(composeTo);
+        while (pendingMailto.Count > 0)
+            (composeOwner ?? this).CreateReplyEditor().OpenMailtoCompose(account, pendingMailto.Dequeue());
+    }
+
+    private void OpenMailtoCompose(MailAccount account, MailtoRequest request)
+    {
+        OpenNewCompose(account);
         (composeTo.Text, composeCc.Text, composeBcc.Text, composeSubject.Text) =
             (request.To, request.Cc, request.Bcc, request.Subject);
+        composeAddressDetails.Checked = HasComposeAddressDetails();
         if (request.Body.Length > 0)
         {
             composeBody.SelectionStart = 0;
             composeBody.SelectionLength = 0;
             composeBody.SelectedText = request.Body + Environment.NewLine + Environment.NewLine;
         }
-        if (pendingMailto.Count > 0 && composeWindow is { } window)
-            window.Disposed += (_, _) => this.PostIfHandleAvailable(OpenPendingMailto);
     }
 }
 

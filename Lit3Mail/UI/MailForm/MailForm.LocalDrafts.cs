@@ -15,6 +15,11 @@ public partial class MailForm
 
     private async Task RefreshLocalDraftCountAsync()
     {
+        if (composeOwner is not null)
+        {
+            await composeOwner.RefreshLocalDraftCountAsync();
+            return;
+        }
         if (database is null || IsDisposed || Disposing)
             return;
         int request = ++localDraftCountRequest;

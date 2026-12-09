@@ -33,6 +33,8 @@ include the licences and notices required by their respective terms.
 | Microsoft Windows App SDK (Foundation, Base and InteractiveExperiences) | Microsoft Software License Terms for the bundled binaries. See `license.txt` in the [Foundation](https://www.nuget.org/packages/Microsoft.WindowsAppSDK.Foundation/2.6.4), [Base](https://www.nuget.org/packages/Microsoft.WindowsAppSDK.Base/2.6.4) and [InteractiveExperiences](https://www.nuget.org/packages/Microsoft.WindowsAppSDK.InteractiveExperiences/2.6.4) NuGet packages, and `NOTICE.txt` in Base. |
 | .NET and Windows Forms | MIT for upstream source. Microsoft documents additional terms for certain Windows SDK and runtime binaries. [WinForms licence](https://github.com/dotnet/winforms/blob/main/LICENSE.TXT) · [.NET licensing information](https://github.com/dotnet/core/blob/main/license-information.md) |
 
+This is a brief overview, not a complete redistribution notice bundle. Refer to the packages' supplied licences and third-party notices when distributing the app.
+
 ## Application icon
 
 `Envelope.ico` was created by ChatGPT. 

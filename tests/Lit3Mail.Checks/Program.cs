@@ -33,6 +33,21 @@ internal static partial class Program
         string root = Directory.CreateTempSubdirectory("Lit3Mail-checks-").FullName;
         try
         {
+            if (args is ["--folder-selection-check"])
+            {
+                CheckFolderSelections(Path.Combine(root, "folder-selection"));
+                return 0;
+            }
+            if (args is ["--flag-retry-check"])
+            {
+                Task.Run(CheckFlagRetries).GetAwaiter().GetResult();
+                return 0;
+            }
+            if (args is ["--reply-windows-check"])
+            {
+                CheckReplyWindows(Path.Combine(root, "reply-windows"));
+                return 0;
+            }
             if (args is ["--quote-header-check"])
             {
                 CheckQuoteHeaderFont();
@@ -145,6 +160,7 @@ internal static partial class Program
             if (args is ["--sync-check"])
             {
                 CheckIncrementalFlags();
+                Task.Run(CheckFlagRetries).GetAwaiter().GetResult();
                 Task.Run(CheckAccountConcurrency).GetAwaiter().GetResult();
                 return 0;
             }
@@ -178,6 +194,7 @@ internal static partial class Program
             CheckUnreadReminderBadge();
             CheckReminderActions();
             CheckIncrementalFlags();
+            Task.Run(CheckFlagRetries).GetAwaiter().GetResult();
             CheckInstalledAppsRegistration();
             CheckMailtoParsing();
             CheckMailtoCompose(Path.Combine(root, "mailto-compose"));

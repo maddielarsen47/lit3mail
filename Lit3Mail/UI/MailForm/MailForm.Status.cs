@@ -86,6 +86,11 @@ public partial class MailForm
 
     private void ShowComposeOperationStatus(string message, bool inProgress = false, bool persistent = false)
     {
+        if (composeOwner is not null)
+        {
+            composeOwner.ShowComposeOperationStatus(message, inProgress, persistent);
+            return;
+        }
         composeStatusTimer.Stop();
         composeOperationStatus.Text = message;
         dismissComposeStatus.Visible = persistent;

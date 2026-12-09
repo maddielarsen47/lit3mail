@@ -127,6 +127,7 @@ public partial class MailForm
         InitializeAutomaticDraftSaving();
         EnableComposeFileDrop(composePage);
         Controls.Add(composePage);
+        composeSubject.TextChanged += (_, _) => UpdateComposeWindowTitle();
 
         composeBody.TextChanged += (_, _) =>
         {
@@ -211,7 +212,7 @@ public partial class MailForm
         composeAutoSaveStatus.Text = database is null ? "" : "Drafts save automatically on this computer.";
         sendMail.Enabled = ComposeSender?.Mailbox is not null;
         saveDraft.Enabled = database is not null || sendMail.Enabled;
-        composeAddressDetails.Checked = false;
+        composeAddressDetails.Checked = HasComposeAddressDetails();
         var window = composeWindow ?? CreateComposeWindow();
         composePage.Show();
         window.Show();
@@ -221,6 +222,11 @@ public partial class MailForm
         UpdateRecipientAccount();
         focus.Focus();
     }
+
+    private bool HasComposeAddressDetails() =>
+        !string.IsNullOrWhiteSpace(composeBcc.Text) || requestDelivery.Checked || requestReadReceipt.Checked ||
+        !string.IsNullOrWhiteSpace(composeReplyTo.Text) &&
+        !string.Equals(composeReplyTo.Text.Trim(), ComposeSender?.Email.Trim(), StringComparison.OrdinalIgnoreCase);
 
     private bool FocusComposeWindow()
     {
@@ -244,10 +250,11 @@ public partial class MailForm
         };
         window.Activated += async (_, _) =>
         {
-            OnMailWindowActivated();
-            await DismissMailRemindersAsync();
+            var owner = composeOwner ?? this;
+            owner.OnMailWindowActivated();
+            await owner.DismissMailRemindersAsync();
         };
-        window.Deactivate += (_, _) => CheckMailWindowFocus();
+        window.Deactivate += (_, _) => (composeOwner ?? this).CheckMailWindowFocus();
         window.FormClosing += (_, args) =>
         {
             if (args.CloseReason != CloseReason.UserClosing)
@@ -260,6 +267,8 @@ public partial class MailForm
             });
         };
         composeWindow = window;
+        InitializeComposeWindowSize(window);
+        UpdateComposeWindowTitle();
         window.Controls.Add(composePage);
         EnableComposeFileDrop(window, includeChildren: false);
         WindowChromeTheme.Apply(window, darkTitleBar);
@@ -270,9 +279,17 @@ public partial class MailForm
     {
         if (composeWindow is not { } window)
             return;
+        RememberComposeWindowSize(window);
         composeWindow = null;
         Controls.Add(composePage);
         window.Dispose();
+    }
+
+    private void UpdateComposeWindowTitle()
+    {
+        if (composeWindow is { } window)
+            window.Text = string.IsNullOrWhiteSpace(composeSubject.Text)
+                ? "New Mail" : $"New Mail - {composeSubject.Text}";
     }
 
     private ComposeDraft CaptureDraft()
@@ -518,7 +535,16 @@ public partial class MailForm
         var folder = originFolder ?? SelectedFolder;
         var mail = originMail ?? SelectedMessage;
         var content = originContent ?? previewContent;
-        if (FocusComposeWindow() || composeSession.OperationPending || folder is null || mail is null || content is null)
+        if (folder is null || mail is null || content is null)
+            return;
+        if (composeOwner is null)
+        {
+            var editor = CreateReplyEditor();
+            await editor.OpenResponseAsync(isReply, includeOtherRecipients, folder, mail, content,
+                allowImages ?? ShouldShowRemoteContent(mail.Id));
+            return;
+        }
+        if (composeSession.OperationPending)
             return;
 
         (composeTo.Text, composeCc.Text) = includeOtherRecipients
@@ -538,7 +564,7 @@ public partial class MailForm
         };
         string addressLines = string.Concat(originalAddresses
             .Where(field => !string.IsNullOrWhiteSpace(field.Value))
-            .Select(field => $"{field.Label}: {field.Value}\r\n"));
+            .Select(field => $"{field.Label}: {mail.QuoteAddresses(field.Value)}\r\n"));
         SetComposeBody(folder.Account,
             $"{ComposeHtmlQuote.OriginalHeader}\r\n{addressLines}"
             + $"Date: {mail.Date.ToString(DateFormat)}\r\nSubject: {mail.Subject}\r\n\r\n", quotedContent,
@@ -893,7 +919,7 @@ public partial class MailForm
             }
 
             if (originalMessage is { MessageId: var originalId } && originalId != Guid.Empty)
-                responseFlagCompletion = Task.WhenAll(responseFlagCompletion, MarkOriginalResponseAsync(originalMessage));
+                responseFlagCompletion = Task.WhenAll(responseFlagCompletion, (composeOwner ?? this).MarkOriginalResponseAsync(originalMessage));
             if (SelectedFolder == sentFolder && ReferenceEquals(sender.Mailbox, mailbox))
             {
                 if (sent.Summary is { } sentSummary && loadedUnfilteredFolder == sentFolder &&
@@ -946,12 +972,21 @@ public partial class MailForm
         }
     }
 
-    private void OpenNewCompose()
+    private void OpenNewCompose(MailAccount? account = null)
     {
-        if (FocusComposeWindow() || composeSession.OperationPending || SelectedFolder is not { } entry)
+        account ??= SelectedFolder?.Account ?? accounts.FirstOrDefault();
+        if (account is null || backgroundShutdown)
             return;
+        if (composeOwner is null)
+        {
+            CreateReplyEditor().OpenNewCompose(account);
+            return;
+        }
+        if (composeSession.OperationPending)
+            return;
+        PopulateSenders(account);
         (composeTo.Text, composeCc.Text, composeBcc.Text, composeSubject.Text) = ("", "", "", "");
-        SetComposeBody(entry.Account);
+        SetComposeBody(account);
         OpenCompose(composeTo);
     }
 
@@ -1427,6 +1462,30 @@ public partial class MailForm
         composePage.ClientSizeChanged += (_, _) => composeStatus.MaximumSize =
             new Size(Math.Max(1, composePage.ClientSize.Width - composePage.Padding.Horizontal), 0);
         formScroll.Controls.Add(fields);
+        bool fittingEditor = false;
+        fields.Layout += (_, _) => FitEditorHeight();
+        formScroll.ClientSizeChanged += (_, _) => FitEditorHeight();
+
+        void FitEditorHeight()
+        {
+            if (fittingEditor || !composePage.Visible)
+                return;
+            fittingEditor = true;
+            try
+            {
+                int editorIndex = fields.GetRow(composeBody.Parent!);
+                var heights = fields.GetRowHeights();
+                if (editorIndex < 0 || editorIndex >= heights.Length)
+                    return;
+                int otherHeight = heights.Sum() - heights[editorIndex] + fields.Padding.Vertical;
+                int height = Math.Max(LogicalToDeviceUnits(ComposePaneHeight) + composeBody.Parent!.Margin.Vertical,
+                    formScroll.ClientSize.Height - otherHeight);
+                if ((int)editorRow.Height != height)
+                    editorRow.Height = height;
+            }
+            finally { fittingEditor = false; }
+        }
+
         composePage.Controls.Add(formScroll);
         composePage.Controls.Add(composeStatus);
         if (database is not null)

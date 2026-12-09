@@ -18,6 +18,8 @@ public partial class MailForm : Form, IMessageFilter
     private bool suppressSearchReload;
     private bool preserveSearchOnFolderChange;
     private Guid? selectedMessageId;
+    private readonly Dictionary<(Guid Account, string Connection, string Folder), MailSummary> folderSelections = [];
+    private MailSummary? pendingFolderSelection;
     private bool selectionMade;
     private MailSummary? SelectedMessage
     {
@@ -275,10 +277,19 @@ public partial class MailForm : Form, IMessageFilter
 
     public MailForm() : this(LocalDatabase.ForCurrentUser()) { }
 
-    internal MailForm(LocalDatabase store)
+    internal MailForm(LocalDatabase store) : this(store, null) { }
+
+    private MailForm(LocalDatabase store, MailForm? composeOwner)
     {
+        this.composeOwner = composeOwner;
         database = store;
-        LoadAccountSettings(database);
+        if (composeOwner is null)
+            LoadAccountSettings(database);
+        else
+        {
+            accounts = composeOwner.accounts;
+            sendGate = composeOwner.sendGate;
+        }
 
         bool firstRun = accounts.Count == 0;
         if (firstRun)
@@ -320,6 +331,8 @@ public partial class MailForm : Form, IMessageFilter
         {
             Disposed -= releaseResources;
             Application.RemoveMessageFilter(this);
+            foreach (var editor in replyEditors.ToArray())
+                editor.Dispose();
             composeWindow?.Dispose();
             ClosePreviewWindows();
             envelopeIcon.Dispose();
@@ -331,7 +344,8 @@ public partial class MailForm : Form, IMessageFilter
             flagIconFont.Dispose();
             mailboxLifetime.Cancel();
             mailboxLifetime.Dispose();
-            database?.Dispose();
+            if (composeOwner is null)
+                database?.Dispose();
         };
         Disposed += releaseResources;
 
@@ -340,6 +354,23 @@ public partial class MailForm : Form, IMessageFilter
             Dock = DockStyle.Fill, Size = ClientSize, SplitterDistance = 186,
             FixedPanel = FixedPanel.Panel1
         };
+        if (composeOwner is not null)
+        {
+            // Reuse the compose workflow with independent controls and session state;
+            // the main form alone owns accounts and application-wide services.
+            InitializeAttachmentControls();
+            InitializeStatusBars();
+            InitializeExport();
+            InitializeFolderActions();
+            InitializeCompose(headingFont, hints);
+            theme.Items.AddRange(["System", "Light", "Dark"]);
+            theme.SelectedIndex = composeOwner.theme.SelectedIndex;
+            automaticRemoteContent.Checked = composeOwner.automaticRemoteContent.Checked;
+            ApplyTheme();
+            _ = Handle;
+            Application.AddMessageFilter(this);
+            return;
+        }
         folders.AccessibleName = "Folders";
         messages.AccessibleName = "Email list";
         messages.AccessibleDescription = "Press Control+Shift+S to sort by the current column; press again to reverse the order.";
@@ -739,7 +770,10 @@ public partial class MailForm : Form, IMessageFilter
             openedEmlPath = null;
             UpdateMessageSelectionCount();
             ++emlOpenVersion;
+            RememberFolderSelection();
             selectedFolder = entry;
+            pendingFolderSelection = folderSelections.GetValueOrDefault(
+                (entry.Account.Id, entry.Account.ConnectionKey(), entry.Folder!));
             if (!preserveSearchOnFolderChange)
             {
                 bool wasSuppressed = suppressSearchReload;
@@ -803,6 +837,12 @@ public partial class MailForm : Form, IMessageFilter
         {
             if (clearingLocalData)
                 return;
+            if (!e.Cancel && !shutdownReady && replyEditors.Any(editor => editor.composeWindow is { Visible: true }))
+            {
+                e.Cancel = true;
+                _ = CloseReplyEditorsBeforeExitAsync();
+                return;
+            }
             if (backgroundShutdown && !shutdownReady)
             {
                 e.Cancel = true;
@@ -987,7 +1027,9 @@ public partial class MailForm : Form, IMessageFilter
         StyleButton(composeAddressDetails, chrome, ink, border, selectedBackground);
         foreach (var field in new[] { search, composeTo, composeCc, composeBcc, composeReplyTo, composeSubject })
         {
-            field.Parent!.BackColor = field.BackColor = surface;
+            field.BackColor = surface;
+            if (field.Parent is { } frame)
+                frame.BackColor = surface;
             field.ForeColor = ink;
         }
         foreach (var button in new[] { newEmail, checkMail, localDrafts, settings, openEml, updateNotice, backToMail, addAccount, backFromCompose,
@@ -1033,6 +1075,11 @@ public partial class MailForm : Form, IMessageFilter
         foreach (var window in Application.OpenForms.Cast<Form>().Append(this)
             .Concat(composeWindow is { } compose ? new[] { compose } : Array.Empty<Form>()).Distinct().ToArray())
             WindowChromeTheme.Apply(window, darkTitleBar);
+        foreach (var editor in replyEditors)
+        {
+            editor.theme.SelectedIndex = theme.SelectedIndex;
+            editor.ApplyTheme();
+        }
         folders.Invalidate();
     }
 
@@ -1660,6 +1707,12 @@ public partial class MailForm : Form, IMessageFilter
                 rebuildingRows = false;
                 UpdateMessageSelectionCount();
             }
+            if (pendingFolderSelection is { } remembered &&
+                newRows.Any(mail => mail.Id == remembered.Id))
+            {
+                RenderFolder(messages.Rows.Cast<DataGridViewRow>().Select(row => (MailSummary)row.Tag!).ToArray(), remembered);
+                _ = ShowPreview();
+            }
         }
 
         bool IsPendingMoveSource() =>
@@ -1922,6 +1975,7 @@ public partial class MailForm : Form, IMessageFilter
     private void RenderFolder(IReadOnlyList<MailSummary> folderMail, MailSummary? selected,
         bool preserveScrollAnchor = true, bool preserveSelection = false)
     {
+        selected ??= pendingFolderSelection;
         var currentId = (messages.CurrentCell?.OwningRow?.Tag as MailSummary)?.Id;
         int currentColumn = messages.CurrentCell?.ColumnIndex ?? 3;
         var selectedIds = selectionMade
@@ -2001,6 +2055,11 @@ public partial class MailForm : Form, IMessageFilter
             }
             selectionMade = selectedRows.Count > 0;
             selectedMessageId = SelectedMessage?.Id;
+            if (pendingFolderSelection is { } remembered && selectedRows.Any(row => ((MailSummary)row.Tag!).Id == remembered.Id))
+            {
+                pendingFolderSelection = null;
+                TryScrollMessagesTo(selectedRows.First(row => ((MailSummary)row.Tag!).Id == remembered.Id).Index);
+            }
         }
         finally
         {
@@ -2164,7 +2223,7 @@ public partial class MailForm : Form, IMessageFilter
                     }
                 }
                 if (!backgroundShutdown)
-                    ThemedPopup.Show(this, MailOperationError(error, "Could not update the message flag."), Text);
+                    ThemedPopup.Show(this, MessageFlagFailure(error, mail, entry.Account.Email, entry.Folder ?? mail.Folder, readFlag, value), Text);
                 if (SelectedFolder == entry && ReferenceEquals(entry.Account.Mailbox, mailbox))
                     await ShowFolder(SelectedMessage, backgroundRefresh: true);
             }
@@ -2201,6 +2260,16 @@ public partial class MailForm : Form, IMessageFilter
                 catch (Microsoft.Data.Sqlite.SqliteException) { }
             }
         }
+    }
+
+    private static string MessageFlagFailure(Exception error, MailSummary mail, string account, string folder,
+        bool readFlag, bool value)
+    {
+        string action = readFlag ? (value ? "mark the message as read" : "mark the message as unread")
+            : (value ? "star the message" : "remove the message star");
+        string subject = string.IsNullOrWhiteSpace(mail.Subject) ? "(No subject)" : mail.Subject;
+        string reason = MailOperationError(error, error.Message);
+        return $"Could not {action}.\n\nSubject: {subject}\nAccount: {account}\nFolder: {folder}\n\n{reason}";
     }
 
     private void PaintSortIndicator(object? sender, DataGridViewCellPaintingEventArgs e)
@@ -2289,10 +2358,24 @@ public partial class MailForm : Form, IMessageFilter
         return ordered.ThenByDescending(item => summary(item).Date);
     }
 
+    private void RememberFolderSelection()
+    {
+        if (selectedFolder is not { Folder: { } folder } entry)
+            return;
+        var key = (entry.Account.Id, entry.Account.ConnectionKey(), folder);
+        if (SelectedMessage is { } mail)
+            folderSelections[key] = mail;
+        else if (pendingFolderSelection is null)
+            folderSelections.Remove(key);
+    }
+
     private async Task SelectCurrentMessage()
     {
         if (rebuildingRows)
             return;
+
+        if (messages.SelectedRows.Count > 0)
+            pendingFolderSelection = null;
 
         int selectedCount = messages.SelectedRows.Count;
         if (selectedCount > 0)
@@ -2452,6 +2535,8 @@ public partial class MailForm : Form, IMessageFilter
             details.Add($"To: {mail.ToAddresses}");
             if (mail.CcAddresses.Length > 0)
                 details.Add($"Cc: {mail.CcAddresses}");
+            if (!string.IsNullOrWhiteSpace(mail.BccAddresses))
+                details.Add($"Bcc: {mail.BccAddresses}");
         }
         details.Add(mail.Date.ToString(DateFormat));
         if (mail.Attachments)
