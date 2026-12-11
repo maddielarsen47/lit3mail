@@ -13,6 +13,12 @@ internal static partial class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        if (args is ["--proofing-dictionary-probe", var settingsPath, var addedWord, var proofingLanguage])
+        {
+            var settings = new ProofingPreferences(settingsPath);
+            return settings.Language == proofingLanguage && settings.AcceptedWords().Contains(addedWord) &&
+                !ComposeProofing.Check(addedWord, proofingLanguage, personalDictionary: settings).Any(issue => issue.Spelling) ? 0 : 1;
+        }
         if (Environment.GetEnvironmentVariable("LIT3MAIL_CHECK_RESTART_PROBE") is { Length: > 0 } restartProbe)
         {
             File.WriteAllText(restartProbe, JsonSerializer.Serialize(new { Elevated = DesktopShell.IsElevated }));
@@ -33,6 +39,11 @@ internal static partial class Program
         string root = Directory.CreateTempSubdirectory("Lit3Mail-checks-").FullName;
         try
         {
+            if (args is ["--compose-tools-check"])
+            {
+                CheckComposeTools(Path.Combine(root, "compose-tools"));
+                return 0;
+            }
             if (args is ["--contact-display-check"])
             {
                 var contact = new MailContact("jane@example.test", "  \"Jane\r\n Smith\"  ", "Example Company",

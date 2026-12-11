@@ -39,7 +39,7 @@ public partial class MailForm
             owner => ShowMessageProtocolsAsync(mail, entry?.Account, owner, owner.Content),
             owner => originalEml is not null || entry is not null && ReferenceEquals(entry.Account.Mailbox, mailbox)
                 ? ExportMessagesAsync(true, entry, mail, owner, originalEml) : Task.CompletedTask,
-            WithTooltipContacts(mail, entry?.Account).ContactToolTip,
+            WithTooltipContacts(mail, entry?.Account).ContactToolTip, OpenMailto,
             (owner, unsubscribe, receipt) =>
             {
                 var details = mail.Protocols ?? new MessageProtocolDetails(null, null, [], [], false, null, null, false);
@@ -220,6 +220,7 @@ public partial class MailForm
         public MailContent? Content => content;
         public bool AllowsImages => showImages;
         private readonly Func<Task> saveEmail;
+        private readonly Action<string> openMailto;
         private bool showImages;
         private int displayAttempt;
 
@@ -227,10 +228,12 @@ public partial class MailForm
             IMailbox? mailbox, bool allowImages, CancellationToken token, bool serverMessage,
             bool draft, bool canMarkNotSpam, Func<string, PreviewWindow, Task> runAction, Action dismissMoveMenu,
             Func<string, Task> openAttachmentFile, Func<PreviewWindow, Task> showProtocols,
-            Func<IWin32Window, Task> exportEmail, string contactToolTip,
+            Func<IWin32Window, Task> exportEmail, string contactToolTip, Action<string> openMailto,
             Action<Form, Button, Button> configureProtocolActions)
         {
             this.dismissMoveMenu = dismissMoveMenu;
+            this.openMailto = openMailto;
+            html.OpenMailtoRequested += openMailto;
             saveEmail = () => exportEmail(this);
             html.SaveEmailRequested += async (_, _) => await saveEmail();
             lifetime = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -564,6 +567,7 @@ public partial class MailForm
                 int index = Controls.GetChildIndex(html);
                 html.Dispose();
                 html = new HtmlMailPreview { Dock = DockStyle.Fill, AccessibleName = "HTML email body" };
+                html.OpenMailtoRequested += openMailto;
                 html.SaveEmailRequested += async (_, _) => await saveEmail();
                 html.PreviewPointerPressed += (_, _) => dismissMoveMenu();
                 Controls.Add(html);

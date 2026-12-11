@@ -36,6 +36,7 @@ internal sealed class HtmlMailPreview : WebView2
     private bool darkScrollbars;
     internal event EventHandler? PreviewPointerPressed;
     internal event EventHandler? SaveEmailRequested;
+    internal event Action<string>? OpenMailtoRequested;
     public HtmlMailPreview() : this(null) { }
 
     internal HtmlMailPreview(string? dataFolder)
@@ -684,6 +685,11 @@ internal sealed class HtmlMailPreview : WebView2
 
     private void OpenClickedLink(string address, bool userInitiated)
     {
+        if (userInitiated && address.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase))
+        {
+            this.PostIfHandleAvailable(() => OpenMailtoRequested?.Invoke(address));
+            return;
+        }
         if (GetClickedWebLink(address, userInitiated) is not { } link)
             return;
         this.PostIfHandleAvailable(() =>

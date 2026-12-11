@@ -50,7 +50,7 @@ public partial class MailForm
         Dock = DockStyle.Fill, Visible = false, Padding = new Padding(1)
     };
     private readonly RowStyle composeQuoteRow = new(SizeType.Absolute, 0);
-    private readonly Label composeQuoteLabel = new() { Text = "Quote", AutoSize = true, Visible = false };
+    private readonly Label composeQuoteLabel = new() { Text = "Quote (read-only)", AutoSize = true, Visible = false };
     private readonly List<Button> composeActionCopies = [];
     private readonly PaddedMailBody composeQuoteFallback = new()
     {
@@ -277,6 +277,7 @@ public partial class MailForm
 
     private void DisposeComposeWindow()
     {
+        CollapseComposeEditor();
         if (composeWindow is not { } window)
             return;
         RememberComposeWindowSize(window);
@@ -1291,6 +1292,8 @@ public partial class MailForm
         AddFormattingAction("↑", "Increase font size", () => composeBody.ChangeFontSize(1));
         AddFormattingAction("↓", "Decrease font size", () => composeBody.ChangeFontSize(-1));
         AddFormattingAction("Reset", "Reset formatting", composeBody.ResetFormatting);
+        AddFormattingAction("Check", "Spelling and grammar (F7)", composeBody.ShowProofing);
+        AddFormattingAction("Expand", "Expand editor to full screen", ExpandComposeEditor);
 
         void AddFormattingButton(string glyph, string label, FontStyle style, Func<bool> isActive, Action toggle,
             ToolbarIcon? icon = null)
@@ -1321,6 +1324,13 @@ public partial class MailForm
                 action();
             };
             AddToolbarButton(button, label);
+            if (glyph == "Check")
+                _ = new ComposeProofingIndicator(composeBody, button, hints);
+            if (glyph == "Expand")
+            {
+                expandComposeButton = button;
+                composeToolbarHints = hints;
+            }
         }
 
         void AddToolbarButton(ButtonBase button, string label)
@@ -1328,6 +1338,7 @@ public partial class MailForm
             button.AccessibleName = label;
             button.Margin = new Padding(0, 0, 6, 3);
             button.FontChanged += (_, _) => FitLabel();
+            button.TextChanged += (_, _) => FitLabel();
             hints.SetToolTip(button, label);
             composeFormatting.Controls.Add(button);
             FitLabel();
@@ -1468,7 +1479,7 @@ public partial class MailForm
 
         void FitEditorHeight()
         {
-            if (fittingEditor || !composePage.Visible)
+            if (fittingEditor || expandedComposeEditor is not null || !composePage.Visible)
                 return;
             fittingEditor = true;
             try

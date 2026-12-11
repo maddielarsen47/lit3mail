@@ -4,6 +4,13 @@ Run on Windows with the .NET 10 SDK and an active Windows Explorer desktop:
 dotnet run --project tests/Lit3Mail.Checks
 ```
 
+Compose spelling, basic English grammar, correction dialog and full-screen editor checks
+(uses installed Windows English spelling dictionaries; no mail sent):
+
+```powershell
+dotnet run --project tests/Lit3Mail.Checks -- --compose-tools-check
+```
+
 Folder selection restoration checks (temporary cached mail; no server connections):
 
 ```powershell

@@ -56,7 +56,7 @@ internal static class ThemedPopup
 
     private static void ApplyColors(Control control, Color surface, Color chrome, Color ink, Color border, Color hover)
     {
-        control.BackColor = control is Button ? chrome : surface;
+        control.BackColor = control is Button or ComboBox ? chrome : surface;
         control.ForeColor = ink;
         if (control is Button button)
         {

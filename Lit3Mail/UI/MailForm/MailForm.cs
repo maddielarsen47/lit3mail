@@ -2624,6 +2624,7 @@ public partial class MailForm : Form, IMessageFilter
             Dock = DockStyle.Fill, Visible = false, AccessibleName = "HTML email body"
         };
         htmlPreview.SaveEmailRequested += async (_, _) => await ExportMessagesAsync(true);
+        htmlPreview.OpenMailtoRequested += OpenMailto;
         htmlPreview.PreviewPointerPressed += (_, _) => CloseMoveMenu();
         htmlPreview.ApplyScrollbarTheme(darkTitleBar);
         htmlPreview.KeyDown += (_, e) =>

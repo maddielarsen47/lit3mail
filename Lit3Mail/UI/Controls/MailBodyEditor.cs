@@ -39,6 +39,10 @@ internal sealed class MailBodyEditor : RichTextBox
         var paste = menu.Items.Add("Paste", null, (_, _) => PasteClipboard());
         menu.Items.Add("Select All", null, (_, _) => SelectAll());
         menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(new ToolStripMenuItem("Spelling and grammar…", null, (_, _) => ShowProofing())
+        {
+            ShortcutKeyDisplayString = "F7"
+        });
         menu.Items.Add(new ToolStripMenuItem("Find...", null, (_, _) => PreviewFind.Show(this))
         {
             ShortcutKeyDisplayString = "Ctrl+F"
@@ -59,6 +63,17 @@ internal sealed class MailBodyEditor : RichTextBox
         Clear();
         AppendPlainText(text);
         Select(0, 0);
+    }
+
+    internal event EventHandler? ProofingCompleted;
+
+    internal void ShowProofing()
+    {
+        if (ReadOnly) return;
+        using var dialog = new ComposeProofingDialog(this);
+        dialog.ShowDialog(FindForm());
+        ProofingCompleted?.Invoke(this, EventArgs.Empty);
+        Focus();
     }
 
     public void InsertHtmlOrText(string value)
@@ -170,6 +185,11 @@ internal sealed class MailBodyEditor : RichTextBox
 
     protected override bool ProcessCmdKey(ref Message message, Keys keyData)
     {
+        if (keyData == Keys.F7)
+        {
+            ShowProofing();
+            return true;
+        }
         if (keyData == (Keys.Control | Keys.F))
         {
             PreviewFind.Show(this);
