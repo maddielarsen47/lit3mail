@@ -1658,7 +1658,19 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
             part.ContentId = image.ContentId;
         }
         foreach (var file in mail.Files ?? [])
-            builder.Attachments.Add(file.FileName, file.Bytes, ContentType.Parse(file.MediaType));
+        {
+            if (file.MediaType.Equals("message/rfc822", StringComparison.OrdinalIgnoreCase))
+            {
+                using var source = new MemoryStream(file.Bytes, writable: false);
+                builder.Attachments.Add(new MessagePart
+                {
+                    Message = MimeMessage.Load(source),
+                    ContentDisposition = new ContentDisposition(ContentDisposition.Attachment) { FileName = file.FileName }
+                });
+            }
+            else
+                builder.Attachments.Add(file.FileName, file.Bytes, ContentType.Parse(file.MediaType));
+        }
         return builder.ToMessageBody();
     }
 

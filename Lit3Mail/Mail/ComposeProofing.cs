@@ -89,7 +89,7 @@ internal static class ComposeProofing
 
     internal static string MaskExcludedText(string text)
     {
-        int quote = text.IndexOf(ComposeHtmlQuote.OriginalHeader, StringComparison.Ordinal);
+        int quote = ComposeHtmlQuote.FindHeader(text);
         var chars = text.ToCharArray();
         if (quote >= 0) Array.Fill(chars, ' ', quote, chars.Length - quote);
         string mask = new(chars);

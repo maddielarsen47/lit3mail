@@ -203,6 +203,12 @@ internal static partial class Program
                 CheckPreviewRecovery();
                 return 0;
             }
+            if (args is ["--forward-check"])
+            {
+                CheckQuoteHeaderFont();
+                CheckForwardCompatibility();
+                return 0;
+            }
             if (args is ["--preview-check"])
             {
                 CheckHtmlRendering(root);
@@ -1021,6 +1027,33 @@ internal static partial class Program
         var outgoing = quote.WithReply(new MailContent("Reply", Html: "<p>Reply</p>"));
         Check(outgoing.Html!.Contains("font-size:12pt") && !outgoing.Html.Contains("private@example.test"),
             "Sending a styled quote preserves 12pt headers and still removes quoted BCC recipients");
+    }
+
+    private static void CheckForwardCompatibility()
+    {
+        string header = ComposeHtmlQuote.ForwardHeader + "\nFrom: sender@example.test\nTo: reader@example.test\nBCC: private@example.test\nDate: 15 Dec 2026\nSubject: Original\n\n";
+        var image = new InlineMailImage("evidence", "image/png", [1, 2, 3]);
+        var quote = ComposeHtmlQuote.Create(header, new MailContent("Evidence",
+            "<p>Evidence</p><img src='cid:evidence'><img src='https://example.test/tracker.png'>",
+            [image]), includeImages: false);
+        var sent = quote.WithReply(new MailContent("Please investigate", "<p>Please investigate</p>"));
+        Check(sent.InlineImages?.Count == 1 && sent.Html!.Contains("cid:evidence") &&
+            !sent.Html.Contains("tracker.png"), "Forward retains embedded evidence without enabling remote images");
+        Check(!sent.Body.Contains("private@example.test") && !sent.Html!.Contains("private@example.test"),
+            "Forward header excludes quoted BCC recipients");
+        var draft = quote.WithReply(new MailContent("Please investigate", "<p>Please investigate</p>"), forDraft: true);
+        var restored = ComposeHtmlQuote.RestoreDraftQuote(draft, out var editable);
+        Check(restored is not null && editable.Body == "Please investigate" && restored.Body.Contains("Evidence"),
+            "Forwarded header survives draft restoration");
+        Check(string.IsNullOrWhiteSpace(ComposeProofing.MaskExcludedText(header + "mispellled")),
+            "Forwarded content is excluded from proofing");
+        var original = Encoding.UTF8.GetBytes("From: sender@example.test\r\nTo: reader@example.test\r\nSubject: Original\r\n\r\nComplete original body\r\n");
+        using var body = ServerMailbox.CreateMimeBody(new OutgoingMail("reader@example.test", "", "support@example.test", "",
+            "Fwd: Original", "See attached", Files: [new("original-message.eml", "message/rfc822", original)]));
+        var attached = ((MimeKit.Multipart)body).OfType<MimeKit.MessagePart>().Single();
+        Check(attached.Message?.TextBody?.Contains("Complete original body") == true &&
+            attached.ContentDisposition?.FileName == "original-message.eml",
+            "Original email is attached as a structured RFC822 message");
     }
 
     private static async Task CheckRefreshDeadline()

@@ -17,6 +17,15 @@ internal sealed record ComposeHtmlQuote(string Body, string Html, InlineMailImag
     private const string DraftMarker = "<!--lit3mail-quote:";
     private const string HeaderParagraph = "<p style=\"font-family:'Segoe UI',sans-serif;font-size:12pt !important;\">";
     internal const string OriginalHeader = "--- Original Message ---";
+    internal const string ForwardHeader = "---------- Forwarded message ---------";
+    private const string HeaderPattern = "(?:--- Original Message ---|---------- Forwarded message ---------)";
+
+    internal static int FindHeader(string text, string prefix = "")
+    {
+        int original = text.IndexOf(prefix + OriginalHeader, StringComparison.Ordinal);
+        int forward = text.IndexOf(prefix + ForwardHeader, StringComparison.Ordinal);
+        return original < 0 ? forward : forward < 0 ? original : Math.Min(original, forward);
+    }
     private static readonly HashSet<string> LayoutTags = new(StringComparer.Ordinal)
     {
         "a", "abbr", "address", "b", "blockquote", "br", "caption",
@@ -91,10 +100,11 @@ internal sealed record ComposeHtmlQuote(string Body, string Html, InlineMailImag
                     string value = attribute.Value ?? "";
                     if (key == "src" && name == "img")
                     {
-                        if (!includeImages)
-                            continue;
                         var image = images.FirstOrDefault(item => item.ContentLocation == value)
-                            ?? FindImage(value, original.InlineImages) ?? ReadDataImage(value) ?? approvedImage?.Invoke(value);
+                            ?? FindImage(value, original.InlineImages) ?? ReadDataImage(value);
+                        if (image is null && !includeImages)
+                            continue;
+                        image ??= approvedImage?.Invoke(value);
                         if (image is not null)
                         {
                             if (!images.Contains(image))
@@ -150,7 +160,7 @@ internal sealed record ComposeHtmlQuote(string Body, string Html, InlineMailImag
 
     public MailContent WithReply(MailContent reply, bool forDraft = false)
     {
-        string quoteHtml = Regex.Replace(FormatOriginalHeader(Html), @"\A<div><p\b[^>]*>--- Original Message ---<br>.*?</p>", match =>
+        string quoteHtml = Regex.Replace(FormatOriginalHeader(Html), @"\A<div><p\b[^>]*>" + HeaderPattern + @"<br>.*?</p>", match =>
             Regex.Replace(match.Value, "<br>BCC: [^<]*", "", RegexOptions.IgnoreCase),
             RegexOptions.Singleline);
         if (!forDraft)
@@ -179,14 +189,14 @@ internal sealed record ComposeHtmlQuote(string Body, string Html, InlineMailImag
 
         string replyHtml = html[DocumentStart.Length..quoteStart];
         string body = draft.Body.ReplaceLineEndings("\n");
-        int bodySplit = body.IndexOf("\n\n" + OriginalHeader, StringComparison.Ordinal);
+        int bodySplit = FindHeader(body, "\n\n");
         int markerStart = replyHtml.LastIndexOf(DraftMarker, StringComparison.Ordinal);
         if (markerStart >= 0 && replyHtml.EndsWith("-->", StringComparison.Ordinal) &&
             int.TryParse(replyHtml.AsSpan(markerStart + DraftMarker.Length, replyHtml.Length - markerStart - DraftMarker.Length - 3),
                 NumberStyles.None, CultureInfo.InvariantCulture, out int replyLength))
         {
             replyHtml = replyHtml[..markerStart];
-            if (replyLength <= body.Length && body.AsSpan(replyLength).StartsWith("\n\n" + OriginalHeader, StringComparison.Ordinal))
+            if (replyLength <= body.Length && FindHeader(body[replyLength..], "\n\n") == 0)
                 bodySplit = replyLength;
         }
         if (bodySplit < 0)
@@ -201,7 +211,7 @@ internal sealed record ComposeHtmlQuote(string Body, string Html, InlineMailImag
     }
 
     private static string FormatOriginalHeader(string html) => Regex.Replace(html,
-        @"\A<div><p\b[^>]*>(?=--- Original Message ---)", _ => "<div>" + HeaderParagraph);
+        @"\A<div><p\b[^>]*>(?=" + HeaderPattern + ")", _ => "<div>" + HeaderParagraph);
 
     public string HtmlForPreview() => QuoteStart + ScopeStyles(FormatOriginalHeader(Html)) + "</div>";
 
@@ -333,7 +343,7 @@ internal sealed record ComposeHtmlQuote(string Body, string Html, InlineMailImag
     internal static Group? FindQuotedBcc(string body)
     {
         var header = Regex.Match(body,
-            @"(?m)^--- Original Message ---\r?\n(?:^(?:From|To|CC|Reply-To): [^\r\n]*\r?\n)*(?<bcc>^BCC: [^\r\n]*\r?\n)(?:^(?:From|To|CC|Reply-To): [^\r\n]*\r?\n)*(?=^Date: [^\r\n]*\r?\n^Subject: )");
+            @"(?m)^" + HeaderPattern + @"\r?\n(?:^(?:From|To|CC|Reply-To): [^\r\n]*\r?\n)*(?<bcc>^BCC: [^\r\n]*\r?\n)(?:^(?:From|To|CC|Reply-To): [^\r\n]*\r?\n)*(?=^Date: [^\r\n]*\r?\n^Subject: )");
         return header.Success ? header.Groups["bcc"] : null;
     }
 

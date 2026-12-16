@@ -548,6 +548,27 @@ public partial class MailForm
         if (composeSession.OperationPending)
             return;
 
+        MailFileAttachment? originalFile = null;
+        if (!isReply && content.PreviewTooLarge)
+        {
+            try
+            {
+                if (folder.Account.Mailbox is not { } sourceMailbox || folder.Folder is not { } originalFolder)
+                    throw new IOException("The original message is unavailable.");
+                using var output = new ComposeAttachmentLimits.DecodeBuffer(ComposeAttachmentLimits.RemainingFileBytes(0));
+                await sourceMailbox.ExportMessageAsync(originalFolder, mail.Id, output, mailboxLifetime.Token);
+                if (IsDisposed) return;
+                originalFile = new("original-message.eml", "message/rfc822", output.ToArray());
+            }
+            catch (OperationCanceledException) when (mailboxLifetime.IsCancellationRequested) { return; }
+            catch (Exception error)
+            {
+                ThemedPopup.Show(ComposeDialogOwner,
+                    MailOperationError(error, "Could not attach the complete original email. The forward was not opened."), Text);
+                return;
+            }
+        }
+
         (composeTo.Text, composeCc.Text) = includeOtherRecipients
             ? ReplyRecipients.ReplyAll(mail, accounts.Select(account => account.Email))
             : (isReply ? ReplyRecipients.ReplyTarget(mail) : "", "");
@@ -555,9 +576,11 @@ public partial class MailForm
         string prefix = isReply ? "Re: " : "Fwd: ";
         composeSubject.Text = mail.Subject.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
             ? mail.Subject : prefix + mail.Subject;
-        var quotedContent = content.PreviewTooLarge
-            ? content with { Body = "[Original message body omitted because it is too large to preview.]" }
-            : content;
+        var quotedContent = originalFile is not null
+            ? new MailContent("The complete original email, including its attachments, is attached as original-message.eml.")
+            : content.PreviewTooLarge
+                ? content with { Body = "[Original message body omitted because it is too large to preview.]" }
+                : content;
         var originalAddresses = new (string Label, string Value)[]
         {
             ("From", mail.FromAddress), ("To", mail.ToAddresses), ("CC", mail.CcAddresses),
@@ -566,19 +589,30 @@ public partial class MailForm
         string addressLines = string.Concat(originalAddresses
             .Where(field => !string.IsNullOrWhiteSpace(field.Value))
             .Select(field => $"{field.Label}: {mail.QuoteAddresses(field.Value)}\r\n"));
+        string quotedDate = mail.Date.ToString("ddd, dd MMM yyyy HH:mm:ss zzz", System.Globalization.CultureInfo.InvariantCulture);
         SetComposeBody(folder.Account,
-            $"{ComposeHtmlQuote.OriginalHeader}\r\n{addressLines}"
-            + $"Date: {mail.Date.ToString(DateFormat)}\r\nSubject: {mail.Subject}\r\n\r\n", quotedContent,
+            $"{(isReply ? ComposeHtmlQuote.OriginalHeader : ComposeHtmlQuote.ForwardHeader)}\r\n{addressLines}"
+            + $"Date: {quotedDate}\r\nSubject: {mail.Subject}\r\n\r\n", quotedContent,
             includeQuotedImages: allowImages ?? ShouldShowRemoteContent(mail.Id));
         composeSession.ShowQuoteImages = allowImages ?? (imagePermission == mail.Id);
         if (folder.Folder is { } sourceFolder)
             composeSession.Response = new(folder.Account.Id, folder.Account.ConnectionKey(), sourceFolder, mail.Id, isReply, isReply ? mail.ReplyThread : null);
 
         OpenCompose(isReply ? composeBody : composeTo);
-        if ((mail.Attachments || content.AttachmentList is { Count: > 0 }) &&
+        if (isReply && content.PreviewTooLarge)
+        {
+            ThemedPopup.Show(ComposeDialogOwner,
+                "The original message is too large to quote. Your reply will include an omission notice instead of the original message body. You can still write and send your reply normally.",
+                "Original message omitted", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        if (originalFile is not null)
+        {
+            SetComposeAttachments([originalFile]);
+        }
+        else if ((mail.Attachments || content.AttachmentList is { Count: > 0 }) &&
             folder.Account.Mailbox is { } mailbox &&
-            ThemedPopup.Show(ComposeDialogOwner, "Include attachments from the original email?", Text,
-                MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes)
+            (!isReply || ThemedPopup.Show(ComposeDialogOwner, "Include attachments from the original email?", Text,
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes))
         {
             await IncludeOriginalAttachmentsAsync(mailbox, mail.Id, content.AttachmentList);
         }
