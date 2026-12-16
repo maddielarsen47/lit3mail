@@ -27,7 +27,7 @@ The software is provided as-is, without warranty.
 
 1. Ensure [.NET 10 Desktop Runtime](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) and [Microsoft Edge WebView2 Evergreen Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/#download) are installed. Choose the Windows Desktop Runtime installer and the WebView2 Evergreen Bootstrapper.
 2. Download the portable ZIP release, extract to the location of your choice (e.g. C:/Program Files/Lit3Mail).
-3. Create shortcuts as desired to Lit3Mail.exe, and run it.
+3. Create shortcuts as desired to Lit3Mail.exe, and run it. If Windows says it protected your PC by preventing it running, click More info, then Run anyway: Lit3Mail isn't code-signed for Windows yet, so SmartScreen doesn't know about it.
 4. Configure your account details in **Settings**.
 
 For Gmail, enable **2-Step Verification** in your Google Account and generate
