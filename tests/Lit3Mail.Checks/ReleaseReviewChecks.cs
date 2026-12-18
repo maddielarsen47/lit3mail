@@ -95,7 +95,8 @@ internal static partial class Program
             try
             {
                 using var store = new LocalDatabase(Path.Combine(folder, "retry.db"));
-                using var form = new MailForm(store);
+                using var owner = new MailForm(store);
+                using var form = (MailForm)typeof(MailForm).GetMethod("CreateReplyEditor", Instance)!.Invoke(owner, null)!;
                 _ = form.Handle;
                 OutgoingMail? attempted = null;
                 var mailbox = new SlowCountsMailbox { SendHandler = (mail, _) =>
@@ -110,7 +111,7 @@ internal static partial class Program
                 var entryType = typeof(MailForm).GetNestedType("FolderEntry", System.Reflection.BindingFlags.NonPublic)!;
                 typeof(MailForm).GetField("selectedFolder", Instance)!.SetValue(form,
                     Activator.CreateInstance(entryType, Instance, null, [account, "Inbox"], null));
-                typeof(MailForm).GetMethod("OpenNewCompose", Instance)!.Invoke(form, null);
+                typeof(MailForm).GetMethod("OpenNewCompose", Instance)!.Invoke(form, [account]);
                 var to = (TextBox)typeof(MailForm).GetField("composeTo", Instance)!.GetValue(form)!;
                 to.Text = "reader@example.test";
                 ((TextBox)typeof(MailForm).GetField("composeSubject", Instance)!.GetValue(form)!).Text = "Retry test";
@@ -141,6 +142,12 @@ internal static partial class Program
                 Check(saved.Editor.DeliveryUncertain && saved.Editor.SubmissionId == "earlier-attempt@example.test" &&
                     (bool)reopenedSession.GetType().GetField("DeliveryUncertain", Instance)!.GetValue(reopenedSession)!,
                     "A failure before resubmission preserves uncertainty both in the editor and across restart");
+                ((TextBox)typeof(MailForm).GetField("composeSubject", Instance)!.GetValue(form)!).Text = "Edited after retry";
+                var autoSave = (Task<bool>)typeof(MailForm).GetMethod("AutoSaveComposeAsync", Instance)!.Invoke(form, null)!;
+                Check(await autoSave, "Edited uncertain draft saves automatically");
+                var edited = store.ListLocalDrafts().Select(entry => store.LoadLocalDraft(entry.Id)!).Single();
+                Check(edited.Editor.Subject == "Edited after retry" && edited.Editor.SubmissionId is null &&
+                    edited.Editor.DeliveryUncertain, "Edits retain the warning but cannot match the old Sent copy after restart");
             }
             catch (Exception error) { failure = error; }
             finally { pump.Close(); }

@@ -1266,22 +1266,26 @@ internal sealed partial class LocalDatabase(string path) : IDisposable
         command.Transaction = transaction;
         command.CommandTimeout = 1;
         AddFolderParameters(command, account, folder, connectionKey);
-        command.CommandText = """
-            SELECT json_extract(value, '$.Id')
-            FROM folder_cache, json_each(CASE WHEN json_valid(summaries) THEN summaries ELSE '[]' END)
-            WHERE account_id = $account AND folder = $folder AND connection_key = $connection
-            """;
+        // Complete previews have their own byte budget and can outlive the folder list.
         var retained = new HashSet<Guid>();
-        using (var reader = command.ExecuteReader())
+        if (!completePreview)
         {
-            while (reader.Read())
+            command.CommandText = """
+                SELECT json_extract(value, '$.Id')
+                FROM folder_cache, json_each(CASE WHEN json_valid(summaries) THEN summaries ELSE '[]' END)
+                WHERE account_id = $account AND folder = $folder AND connection_key = $connection
+                """;
+            using (var reader = command.ExecuteReader())
             {
-                if (!reader.IsDBNull(0) && Guid.TryParse(reader.GetString(0), out var id))
-                    retained.Add(id);
+                while (reader.Read())
+                {
+                    if (!reader.IsDBNull(0) && Guid.TryParse(reader.GetString(0), out var id))
+                        retained.Add(id);
+                }
             }
+            if (retained.Count == 0)
+                return;
         }
-        if (retained.Count == 0 && !completePreview)
-            return;
 
         command.CommandText = """
             INSERT INTO message_body_cache (account_id, folder, connection_key, message_id, body, html,
@@ -1290,7 +1294,8 @@ internal sealed partial class LocalDatabase(string path) : IDisposable
             ON CONFLICT(account_id, folder, connection_key, message_id) DO UPDATE SET
                 body = excluded.body, html = excluded.html, inline_images = excluded.inline_images,
                 preview_cached_at = excluded.preview_cached_at, attachment_list = excluded.attachment_list
-            WHERE excluded.inline_images IS NOT NULL OR
+            WHERE (excluded.inline_images IS NOT NULL AND
+                   (NOT $onlyIfMissing OR message_body_cache.inline_images IS NULL OR message_body_cache.attachment_list IS NULL)) OR
                 (message_body_cache.inline_images IS NULL AND (NOT $onlyIfMissing OR message_body_cache.html IS NULL))
             """;
         var message = command.Parameters.Add("$message", SqliteType.Text);

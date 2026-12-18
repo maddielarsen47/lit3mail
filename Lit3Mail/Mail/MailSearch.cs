@@ -46,14 +46,7 @@ internal static class MailSearch
                     "subject" => SearchQuery.SubjectContains(term.Value),
                     _ => SearchQuery.MessageContains(term.Value)
                 });
-            // Widen server date bounds for timezone differences, then check displayed dates locally.
-            foreach (var date in Dates)
-            {
-                if (date.Start is { } start && start > DateTime.MinValue.Date)
-                    criteria = criteria.And(SearchQuery.DeliveredAfter(start.AddDays(-1)));
-                if (date.End is { } end && end < DateTime.MaxValue.Date.AddDays(-2))
-                    criteria = criteria.And(SearchQuery.DeliveredBefore(end.AddDays(date.InclusiveEnd ? 2 : 1)));
-            }
+            // Only MatchesHeaders knows the displayed date (Date header with an INTERNALDATE fallback).
             return criteria;
         }
     }

@@ -222,6 +222,7 @@ internal static partial class Program
             CheckExactSearch();
             Task.Run(CheckExportFormats).GetAwaiter().GetResult();
             CheckExportSelection(Path.Combine(root, "export-selection"));
+            CheckRetryUncertainty(Path.Combine(root, "retry-uncertainty"));
             CheckIndependentEml(Path.Combine(root, "eml"));
             CheckContacts(Path.Combine(root, "contacts"));
             CheckSearchFilters(Path.Combine(root, "search-filters"));
@@ -780,13 +781,13 @@ internal static partial class Program
         store.SaveFolderCache(account, "Inbox", "contacts", [mail]);
         var cached = store.LoadFolderCache(account, "Inbox", "contacts").Single();
         Check(cached.Contacts!.SequenceEqual(contacts) && cached.DescribeAddresses("jane@example.test") ==
-            "jane@example.test · Doe, Jane · Example Company" && cached.ContactToolTip.Contains("Other Person"),
+            "Doe, Jane <jane@example.test> — Example Company" && cached.ContactToolTip.Contains("Other Person"),
             "Cached correspondents and address tooltips preserve email, name and company");
         using (var form = new MailForm(new LocalDatabase(Path.Combine(folder, "contact-ui.db"))))
         {
             var row = (DataGridViewRow)typeof(MailForm).GetMethod("CreateMessageRow", Instance)!.Invoke(form, [cached])!;
             Check(row.Cells[4].Value!.ToString() == cached.GetCorrespondentAddresses() &&
-                row.Cells[4].ToolTipText.Contains("jane@example.test · Doe, Jane · Example Company") &&
+                row.Cells[4].ToolTipText.Contains("Doe, Jane <jane@example.test> — Example Company") &&
                 row.Cells[4].ToolTipText.Contains("Other Person"),
                 "Correspondents shows only addresses while its tooltip includes names and companies");
         }
@@ -798,8 +799,8 @@ internal static partial class Program
         var knownContacts = store.FindKnownContacts(account, "contacts", "")
             .ToDictionary(contact => contact.Address, StringComparer.OrdinalIgnoreCase);
         var enriched = incomplete with { Contacts = incomplete.TooltipContacts(knownContacts) };
-        Check(enriched.ContactToolTip.Contains("jane@example.test · Doe, Jane · Message Company") &&
-            enriched.ContactToolTip.Contains("other@example.test · Other Person") &&
+        Check(enriched.ContactToolTip.Contains("Doe, Jane <jane@example.test> — Message Company") &&
+            enriched.ContactToolTip.Contains("Other Person <other@example.test>") &&
             incomplete.Contacts![0].Name == "",
             "Partial message contacts use saved names without hiding other recipients or changing the message metadata");
         var namedHeaders = incomplete with { FromAddress = "Current Name <jane@example.test>" };
@@ -971,6 +972,13 @@ internal static partial class Program
         var later = exact with { Id = Guid.NewGuid(), Date = new DateTime(2026, 12, 1) };
         store.SaveFolderCache(account, "Sent", "search", [exact, bodyOnly, differentSender, earlier, later]);
         store.SaveMessageBody(account, "Sent", "search", bodyOnly.Id, new MailContent("Project update"));
+        var opened = new MailContent("Opened", InlineImages: [], AttachmentList: []);
+        store.SaveMessageBody(account, "Sent", "search", exact.Id, opened, completePreview: true);
+        store.SaveMessageBodies(account, "Sent", "search", [(exact.Id, opened with { Body = "Background" })],
+            onlyIfMissing: true, completePreview: true);
+        Check(store.GetCachedMessageBodies(account, "Sent", "search").SetEquals([exact.Id]) &&
+            store.LoadMessageBody(account, "Sent", "search", exact.Id) is { Body: "Opened", AttachmentList.Count: 0 },
+            "Complete plain text previews survive a late background save and partial bodies remain eligible");
         var ids = store.SearchFolderCache(account, "Sent", "search",
             "from:alex@example.com to:sam@example.com subject:\"Project update\" after:2026-11-01 before:2026-12-01", CancellationToken.None);
         Check(ids.Select(mail => mail.Id).SequenceEqual([exact.Id]), "Combined sender, recipient, exact subject and dates match only qualifying cached emails");
@@ -1014,6 +1022,14 @@ internal static partial class Program
             "Exact search retains literal phrase matches in decoded body text");
         Check(!MailSearch.BodyMatches("Project Alpha 420", ["Project-Alpha 42"]),
             "Exact search preserves punctuation rather than accepting server tokenization");
+        using var large = new StringReader(new string('x', 4 * 1024 * 1024 + 32765) + "Project Alpha 42");
+        Check(ServerMailbox.SearchLargeBody(large, false, missing, CancellationToken.None),
+            "Search finds a phrase spanning chunks beyond the preview limit");
+        using var html = new StringReader("<b>Project</b> Alpha 42");
+        Check(ServerMailbox.SearchLargeBody(html, true, missing, CancellationToken.None),
+            "Streaming search matches visible text across HTML tags");
+        Check(MailSearch.Parse("date:2026-12-03").ServerCriteria() == MailKit.Search.SearchQuery.All,
+            "Imported messages are not excluded by a different IMAP delivery date");
     }
 
     private static void CheckQuoteHeaderFont()
@@ -1265,7 +1281,7 @@ internal static partial class Program
         var headers = windows[0].Controls.OfType<TextBox>().ToArray();
         var addresses = headers.Single(control => control.AccessibleName == "Message addresses and details");
         var hints = (ToolTip)addresses.GetType().GetField("contactHints", Instance)!.GetValue(addresses)!;
-        Check(hints.GetToolTip(addresses)?.Contains("sender@example.test · Sender Name · Sender Company") == true,
+        Check(hints.GetToolTip(addresses)?.Contains("Sender Name <sender@example.test> — Sender Company") == true,
             "Preview address tooltips show the email, header name and sender company");
         addresses.Focus();
         Application.DoEvents();
@@ -1311,7 +1327,8 @@ internal static partial class Program
         accounts.Clear();
         accounts.Add(account);
         form.OpenMailto("mailto:reader@example.test?cc=copy@example.test&bcc=private@example.test&subject=Email%20link&body=Hello%20there");
-        object Field(string name) => typeof(MailForm).GetField(name, Instance)!.GetValue(form)!;
+        using var editor = ((List<MailForm>)typeof(MailForm).GetField("replyEditors", Instance)!.GetValue(form)!).Single();
+        object Field(string name) => typeof(MailForm).GetField(name, Instance)!.GetValue(editor)!;
         Check(((TextBox)Field("composeTo")).Text == "reader@example.test" &&
             ((TextBox)Field("composeCc")).Text == "copy@example.test" &&
             ((TextBox)Field("composeBcc")).Text == "private@example.test" &&

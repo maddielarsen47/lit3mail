@@ -177,7 +177,13 @@ public partial class MailForm
                 return cached;
             if (canLoad && mailbox is not null)
             {
-                try { return await mailbox.LoadContentAsync(mail.Id, token); }
+                try
+                {
+                    var downloaded = await mailbox.LoadContentAsync(mail.Id, token);
+                    if (connectionKey is not null && entry is not null && !downloaded.PreviewTooLarge)
+                        _ = SaveOpenedPreviewAsync(entry.Account, mail, connectionKey, downloaded);
+                    return downloaded;
+                }
                 catch (Exception) when (!token.IsCancellationRequested && cached is not null) { return cached; }
             }
             return cached ?? new MailContent("This message body is not saved on this computer. Connect to the mail server to read it.");

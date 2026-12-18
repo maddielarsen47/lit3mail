@@ -47,13 +47,13 @@ public partial class MailForm
 
     private async Task<bool> SaveAutomaticDraftSnapshotAsync(ComposeDraft snapshot, ComposeSession session)
     {
-        var savedSnapshot = snapshot;
+        var savedSnapshot = DraftForSave(snapshot);
         if (snapshot.HtmlQuote is { } quote)
         {
             var source = session.QuoteImageSource;
             bool showImages = session.ShowQuoteImages || automaticRemoteContent.Checked;
             var savedQuote = await Task.Run(() => BuildComposeQuote(quote, source, showImages));
-            savedSnapshot = snapshot with { HtmlQuote = savedQuote };
+            savedSnapshot = savedSnapshot with { HtmlQuote = savedQuote };
         }
         bool saved = await SaveDraftLocallyAsync(savedSnapshot, session, automatic: true);
         if (saved)

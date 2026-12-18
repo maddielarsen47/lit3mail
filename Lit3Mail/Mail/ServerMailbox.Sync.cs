@@ -19,7 +19,7 @@ internal sealed partial class ServerMailbox
     private readonly ConcurrentDictionary<string, FolderSync> folderSyncs = new(StringComparer.Ordinal);
 
     private async Task<IReadOnlyList<MailSummary>> ListIncrementallyAsync(string folder, CancellationToken token,
-        Action<IReadOnlyList<MailSummary>>? publishBatch, int? limit, Action<bool>? summaryLoadingChanged,
+        Action<IReadOnlyList<MailSummary>>? publishBatch, int? limit, Guid? prioritizedMessage, Action<bool>? summaryLoadingChanged,
         Action<int>? summaryProgress)
     {
         var state = folderSyncs.GetOrAdd(folder, _ => new FolderSync());
@@ -107,7 +107,15 @@ internal sealed partial class ServerMailbox
                 }
                 try
                 {
-                    foreach (var batch in missing.Chunk(100))
+                    var batches = missing.Chunk(100);
+                    if (publishBatch is not null && prioritizedMessage is { } target)
+                    {
+                        // A notification may start a new process with no local UID mapping.
+                        var priority = missing.FirstOrDefault(uid => MessageIdFor(remote, uid) == target);
+                        if (priority.IsValid)
+                            batches = missing.Where(uid => uid != priority).Chunk(100).Prepend([priority]);
+                    }
+                    foreach (var batch in batches)
                     {
                         var fetched = await remote.FetchAsync(batch, request, token);
                         var loaded = new List<MailSummary>();
@@ -123,7 +131,7 @@ internal sealed partial class ServerMailbox
                         }
                         state.Validity = remote.UidValidity;
                         state.ModSeq = 0; // A retry must reconcile flags before reusing these summaries.
-                        state.Messages = new Dictionary<UniqueId, MailSummary>(merged);
+                        state.Messages = merged; // Gate protects the same dictionary through subsequent batches.
                         summaryLoadingChanged?.Invoke(true); // Receiving a batch resets the inactivity deadline.
                         summaryProgress?.Invoke(merged.Count);
                         if (publishBatch is not null && loaded.Count > 0)

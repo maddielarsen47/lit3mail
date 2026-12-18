@@ -342,115 +342,62 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
         Task<IReadOnlyList<MailSummary>>? cachedSearchMatches = null, Action<bool>? summaryLoadingChanged = null,
         Action<int>? summaryProgress = null)
     {
-        if (MailSearch.Parse(query) is { Valid: true, IsEmpty: true })
-            return await ListIncrementallyAsync(folder, token, publishBatch, limit, summaryLoadingChanged, summaryProgress);
-        using var client = CreateImapClient();
+        var parsed = MailSearch.Parse(query);
+        if (!parsed.Valid)
+            return [];
+        if (parsed.IsEmpty)
+            return await ListIncrementallyAsync(folder, token, publishBatch, limit, prioritizedMessage, summaryLoadingChanged, summaryProgress);
+
+        // Large search sections use the same temporary-file backing as attachments.
+        using var client = imapClientFactory?.Invoke() ?? new AttachmentImapClient();
         await ConnectAsync(client, incoming, token);
         var remote = await ResolveFolderAsync(client, folder, token);
         if (remote is null)
             return [];
-
         await remote.OpenAsync(FolderAccess.ReadOnly, token);
-        var parsed = MailSearch.Parse(query);
-        if (!parsed.Valid)
-            return [];
         if (remote.Count == 0)
             return [];
 
         const MessageSummaryItems items = MessageSummaryItems.UniqueId | MessageSummaryItems.Envelope |
             MessageSummaryItems.Flags | MessageSummaryItems.InternalDate | MessageSummaryItems.BodyStructure;
         var request = new FetchRequest(items, MessageProtocolDetails.HeaderNames);
-        if (parsed.IsEmpty && publishBatch is not null && prioritizedMessage is { } target)
+        const int FirstBatchSize = 50;
+        var criteria = parsed.ServerCriteria();
+        var uids = (await remote.SearchAsync(criteria, token)).ToList();
+        if (cachedSearchMatches is not null)
         {
-            UniqueId uid;
-            if (messages.TryGetValue(target, out var location) && location.Folder == remote.FullName &&
-                location.Validity == remote.UidValidity)
-                uid = location.Uid;
-            else
+            var cachedMatches = await cachedSearchMatches;
+            token.ThrowIfCancellationRequested();
+            var missing = cachedMatches.Select(mail => mail.Id).ToHashSet();
+            missing.ExceptWith(uids.Select(uid => MessageIdFor(remote, uid)));
+            if (missing.Count > 0)
             {
-                // Notification activation can start a fresh process without an in-memory UID map.
-                var uids = await remote.SearchAsync(SearchQuery.All, token);
-                uid = uids.FirstOrDefault(candidate => MessageIdFor(remote, candidate) == target);
-            }
-            if (uid.IsValid)
-            {
-                var fetched = await remote.FetchAsync([uid], request, token);
-                var targetBatch = ConvertSummaries(remote, folder, fetched, 1);
-                if (targetBatch.Length > 0)
-                    publishBatch(targetBatch);
+                // Server text searches can tokenize docket codes differently from local substring searches.
+                // Confirm cached-only matches against live UIDs so moved/deleted messages cannot linger.
+                var live = await remote.SearchAsync(SearchQuery.All, token);
+                uids.AddRange(live.Where(uid => missing.Contains(MessageIdFor(remote, uid))));
             }
         }
-        const int FirstBatchSize = 50;
-        if (parsed.IsEmpty && publishBatch is not null && remote.Count > FirstBatchSize)
+        if (uids.Count == 0)
+            return [];
+        if (publishBatch is not null)
         {
-            var newest = await remote.FetchAsync(remote.Count - FirstBatchSize, -1, request, token);
-            var results = ConvertSummaries(remote, folder, newest, newest.Count).ToList();
-            if (results.Count > 0)
-                publishBatch(results.ToArray());
-
-            // Page by UID so an expunge cannot shift the older message batches.
-            uint firstUid = newest.Count == 0 ? uint.MaxValue : newest.Min(item => item.UniqueId.Id);
-            if (firstUid <= 1)
-                return results;
-
-            var range = new UniqueIdRange(UniqueId.MinValue, new UniqueId(firstUid - 1));
-            var older = await remote.SearchAsync(SearchQuery.Uids(range), token);
-            foreach (var uids in older.OrderByDescending(uid => uid.Id).Chunk(200))
+            var results = new List<MailSummary>();
+            var ordered = uids.OrderByDescending(uid => uid.Id).ToArray();
+            for (int offset = 0; offset < ordered.Length;)
             {
-                var fetched = await remote.FetchAsync(uids, request, token);
-                var batch = ConvertSummaries(remote, folder, fetched, Math.Max(0, LocalDatabase.FolderCacheLimit - results.Count));
+                int count = Math.Min(offset == 0 ? FirstBatchSize : 200, ordered.Length - offset);
+                var fetched = await remote.FetchAsync(new ArraySegment<UniqueId>(ordered, offset, count), request, token);
+                var batch = await FilterSearchResultsAsync(remote, fetched,
+                    ConvertSummaries(remote, folder, fetched, Math.Max(0, LocalDatabase.FolderCacheLimit - offset)), parsed, token);
                 results.AddRange(batch);
                 if (batch.Length > 0)
                     publishBatch(batch);
+                offset += count;
             }
             return results;
         }
-
-        IList<IMessageSummary> summaries;
-        if (parsed.IsEmpty)
-        {
-            int start = limit is { } max ? Math.Max(0, remote.Count - max) : 0;
-            summaries = await remote.FetchAsync(start, -1, request, token);
-        }
-        else
-        {
-            var criteria = parsed.ServerCriteria();
-            var uids = (await remote.SearchAsync(criteria, token)).ToList();
-            if (cachedSearchMatches is not null)
-            {
-                var cachedMatches = await cachedSearchMatches;
-                token.ThrowIfCancellationRequested();
-                var missing = cachedMatches.Select(mail => mail.Id).ToHashSet();
-                missing.ExceptWith(uids.Select(uid => MessageIdFor(remote, uid)));
-                if (missing.Count > 0)
-                {
-                    // Server text searches can tokenize docket codes differently from local substring searches.
-                    // Confirm cached-only matches against live UIDs so moved/deleted messages cannot linger.
-                    var live = await remote.SearchAsync(SearchQuery.All, token);
-                    uids.AddRange(live.Where(uid => missing.Contains(MessageIdFor(remote, uid))));
-                }
-            }
-            if (uids.Count == 0)
-                return [];
-            if (publishBatch is not null)
-            {
-                var results = new List<MailSummary>();
-                var ordered = uids.OrderByDescending(uid => uid.Id).ToArray();
-                for (int offset = 0; offset < ordered.Length;)
-                {
-                    int count = Math.Min(offset == 0 ? FirstBatchSize : 200, ordered.Length - offset);
-                    var fetched = await remote.FetchAsync(new ArraySegment<UniqueId>(ordered, offset, count), request, token);
-                    var batch = await FilterSearchResultsAsync(remote, fetched,
-                        ConvertSummaries(remote, folder, fetched, Math.Max(0, LocalDatabase.FolderCacheLimit - offset)), parsed, token);
-                    results.AddRange(batch);
-                    if (batch.Length > 0)
-                        publishBatch(batch);
-                    offset += count;
-                }
-                return results;
-            }
-            summaries = await remote.FetchAsync(uids, request, token);
-        }
+        var summaries = await remote.FetchAsync(uids, request, token);
         return await FilterSearchResultsAsync(remote, summaries,
             ConvertSummaries(remote, folder, summaries, LocalDatabase.FolderCacheLimit), parsed, token);
     }
@@ -476,16 +423,52 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
             // IMAP servers may tokenize quoted text. Confirm the literal phrase in decoded
             // visible text, just as the local cache does, before publishing server results.
             var remote = fetched[index];
-            var (text, _) = await ReadTextPartAsync(folder, remote.UniqueId, remote.TextBody, token);
-            if (text is null)
+            var part = remote.TextBody is { IsAttachment: false } plain ? plain : remote.HtmlBody;
+            if (part is null || part.IsAttachment)
+                continue;
+            using var stream = await folder.GetStreamAsync(remote.UniqueId, PreviewSection(part), token);
+            if (stream.Length <= MaxPreviewTextBytes)
             {
-                var (html, _) = await ReadTextPartAsync(folder, remote.UniqueId, remote.HtmlBody, token);
-                text = html is null ? "" : ReadHtmlAsText(html);
+                string text = DecodePreviewText(part, stream);
+                if (MailSearch.BodyMatches(part.IsHtml ? ReadHtmlAsText(text) : text, missing))
+                    matches.Add(mail);
+                continue;
             }
-            if (MailSearch.BodyMatches(text, missing))
+            using var content = new MimeContent(stream, PreviewEncoding(part));
+            using var decoded = content.Open();
+            Encoding encoding;
+            try { encoding = Encoding.GetEncoding(part.ContentType.Charset ?? "utf-8"); }
+            catch (ArgumentException) { encoding = Encoding.UTF8; }
+            using var reader = new StreamReader(decoded, encoding);
+            if (SearchLargeBody(reader, part.IsHtml, missing, token))
                 matches.Add(mail);
         }
         return matches.ToArray();
+    }
+
+    internal static bool SearchLargeBody(TextReader reader, bool html, string[] terms, CancellationToken token)
+    {
+        var remaining = terms.ToHashSet(StringComparer.OrdinalIgnoreCase);
+        int overlap = terms.Max(term => term.Length) - 1;
+        string tail = "";
+        foreach (var chunk in html ? HtmlTextChunks(reader, false, token) : PlainTextChunks())
+        {
+            token.ThrowIfCancellationRequested();
+            string window = tail + chunk;
+            remaining.RemoveWhere(term => window.Contains(term, StringComparison.OrdinalIgnoreCase));
+            if (remaining.Count == 0)
+                return true;
+            tail = window.Length <= overlap ? window : window[^overlap..];
+        }
+        return false;
+
+        IEnumerable<string> PlainTextChunks()
+        {
+            var buffer = new char[32768];
+            int count;
+            while ((count = reader.Read(buffer, 0, buffer.Length)) > 0)
+                yield return new string(buffer, 0, count);
+        }
     }
 
     private async Task<IMailFolder?> ResolveFolderAsync(ImapClient client, string folder, CancellationToken token)
@@ -639,9 +622,16 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
 
     public async Task<MailContent> LoadContentAsync(Guid id, CancellationToken token)
     {
+        if (activeDownload is { } download && download.Id == id)
+        {
+            // Changing selection cancels only this wait. A stopped background job can be retried interactively.
+            try { return await download.Content.WaitAsync(token); }
+            catch (Exception) when (!token.IsCancellationRequested) { }
+        }
         using var client = CreateImapClient();
-        var (folder, uid) = await OpenMessageFolderAsync(client, id, FolderAccess.ReadOnly, token);
-        return await LoadContentAsync(folder, uid, id, token);
+        // Keep MIME decoding and inline image processing off the preview window's UI thread.
+        var (folder, uid) = await OpenMessageFolderAsync(client, id, FolderAccess.ReadOnly, token).ConfigureAwait(false);
+        return await LoadContentAsync(folder, uid, id, token).ConfigureAwait(false);
     }
 
     private async Task<MailContent> LoadContentAsync(IMailFolder folder, UniqueId uid, Guid id, CancellationToken token)
@@ -832,6 +822,11 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
             _ => entity.WriteToAsync(output, token)
         };
 
+    // The UI publishes a new snapshot when selection changes. Only the worker touches the backlog.
+    internal volatile Guid[] NearbyMessages = [];
+    private sealed record ActiveDownload(Guid Id, Task<MailContent> Content);
+    private volatile ActiveDownload? activeDownload;
+
     public async IAsyncEnumerable<(Guid Id, MailContent Content)> PrefetchContentsAsync(
         IReadOnlyList<Guid> ids, [EnumeratorCancellation] CancellationToken token)
     {
@@ -852,22 +847,49 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
             foreach (var uid in await ResolveMessageUidsAsync(folder, ids.ToHashSet(), token))
                 known[uid] = RegisterMessage(folder, uid);
 
-        foreach (var uids in known.Keys.Chunk(25))
+        var pending = known.ToDictionary(pair => pair.Value, pair => pair.Key);
+        var backlog = new Queue<Guid>(ids);
+        while (backlog.TryPeek(out var next))
         {
-            var summaries = await folder.FetchAsync(uids, MessageSummaryItems.UniqueId | MessageSummaryItems.BodyStructure, token);
-            foreach (var item in summaries.OrderByDescending(item => item.UniqueId.Id))
+            token.ThrowIfCancellationRequested();
+            if (!pending.ContainsKey(next))
             {
-                if (!known.TryGetValue(item.UniqueId, out Guid id))
+                backlog.Dequeue();
+                continue;
+            }
+            var nearby = NearbyMessages;
+            Guid id = nearby.FirstOrDefault(pending.ContainsKey, next);
+            var uid = pending[id];
+            if (!TryGetPreviewStructure(id, out _))
+            {
+                // Folder listing usually supplied BODYSTRUCTURE. Batch only the missing structures.
+                var batch = nearby.Concat(backlog).Distinct()
+                    .Where(candidate => pending.ContainsKey(candidate) && !TryGetPreviewStructure(candidate, out _))
+                    .Take(25).Select(candidate => pending[candidate]).ToArray();
+                if (batch.Length == 0)
                     continue;
-
-                RememberPreviewStructure(id, item);
-                var content = await LoadContentAsync(folder, item.UniqueId, id, token);
+                var summaries = await folder.FetchAsync(batch, MessageSummaryItems.UniqueId | MessageSummaryItems.BodyStructure, token);
+                foreach (var item in summaries)
+                    if (item.Body is not null && known.TryGetValue(item.UniqueId, out var messageId))
+                        RememberPreviewStructure(messageId, item);
+                if (!TryGetPreviewStructure(id, out _))
+                {
+                    pending.Remove(id); // Removed from the server since the folder was listed.
+                    continue;
+                }
+            }
+            pending.Remove(id);
+            var download = LoadContentAsync(folder, uid, id, token);
+            activeDownload = new(id, download);
+            try
+            {
+                MailContent content;
+                try { content = await download; }
+                catch (MessageNotFoundException) { continue; }
                 if (!content.PreviewTooLarge)
                     yield return (id, content);
-
-                // Give interactive mail operations time between background downloads.
-                await Task.Delay(35, token);
             }
+            finally { activeDownload = null; }
         }
     }
 
@@ -939,11 +961,16 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
     private static string ReadHtmlAsText(string html, bool stripNonVisibleContent = false)
     {
         using var reader = new StringReader(html);
+        return string.Concat(HtmlTextChunks(reader, stripNonVisibleContent, CancellationToken.None)).Trim();
+    }
+
+    private static IEnumerable<string> HtmlTextChunks(TextReader reader, bool stripNonVisibleContent, CancellationToken token)
+    {
         var tokenizer = new HtmlTokenizer(reader);
-        var text = new System.Text.StringBuilder();
         string? hiddenTag = null;
         while (tokenizer.ReadNextToken(out var part))
         {
+            token.ThrowIfCancellationRequested();
             if (hiddenTag is not null)
             {
                 if (part is HtmlTagToken { IsEndTag: true } close &&
@@ -958,11 +985,10 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
                 continue;
             }
             if (part is HtmlDataToken data && part.Kind == HtmlTokenKind.Data)
-                text.Append(data.Data);
+                yield return data.Data;
             else if (part is HtmlTagToken { Id: HtmlTagId.Br or HtmlTagId.P or HtmlTagId.Div })
-                text.AppendLine();
+                yield return Environment.NewLine;
         }
-        return text.ToString().Trim();
     }
 
     public async Task<bool> MarkResponseAsync(ResponseOrigin response, CancellationToken token)

@@ -100,7 +100,7 @@ internal static partial class Program
         var commands = new List<string>();
         var server = Task.Run(async () =>
         {
-            for (int pass = 0; pass < 3; pass++)
+            for (int pass = 0; pass < 5; pass++)
             {
                 using var socket = await listener.AcceptTcpClientAsync(lifetime.Token);
                 await using var stream = new SslStream(socket.GetStream(), false);
@@ -108,6 +108,7 @@ internal static partial class Program
                 using var reader = new StreamReader(stream, Encoding.ASCII, leaveOpen: true);
                 await using var writer = new StreamWriter(stream, Encoding.ASCII, leaveOpen: true) { NewLine = "\r\n", AutoFlush = true };
                 await writer.WriteLineAsync("* OK [CAPABILITY IMAP4rev1] Test IMAP");
+                int count = pass switch { 0 => 2, 1 or 4 => 1, _ => 3 };
                 while (await reader.ReadLineAsync(lifetime.Token) is { } line)
                 {
                     commands.Add(line);
@@ -117,27 +118,37 @@ internal static partial class Program
                     else if (command.StartsWith("EXAMINE") || command.StartsWith("SELECT"))
                     {
                         await writer.WriteLineAsync("* FLAGS (\\Seen \\Flagged \\Answered \\Draft)");
-                        await writer.WriteLineAsync($"* {(pass == 0 ? 2 : 1)} EXISTS");
-                        await writer.WriteLineAsync($"* OK [UIDVALIDITY {(pass == 2 ? 2 : 1)}] Validity");
-                        await writer.WriteLineAsync($"* OK [UIDNEXT {(pass == 0 ? 3 : 2)}] Next");
+                        await writer.WriteLineAsync($"* {count} EXISTS");
+                        await writer.WriteLineAsync($"* OK [UIDVALIDITY {(pass >= 2 ? 2 : 1)}] Validity");
+                        await writer.WriteLineAsync($"* OK [UIDNEXT {count + 1}] Next");
                         await writer.WriteLineAsync(tag + " OK [READ-ONLY] Examined");
                         continue;
                     }
-                    else if (command.StartsWith("UID SEARCH")) await writer.WriteLineAsync(pass == 0 ? "* SEARCH 1 2" : "* SEARCH 1");
+                    else if (command.StartsWith("UID SEARCH")) await writer.WriteLineAsync("* SEARCH " + string.Join(" ", Enumerable.Range(1, count)));
+                    else if (pass == 4 && command.Contains("BODY.PEEK[TEXT]"))
+                    {
+                        string body = new string('x', 4 * 1024 * 1024) + "needle";
+                        await writer.WriteLineAsync($"* 1 FETCH (UID 1 BODY[TEXT] {{{body.Length}}}\r\n{body})");
+                    }
+                    else if (pass == 3 && command.StartsWith("UID FETCH") && command.Contains("BODY.PEEK[TEXT]"))
+                    {
+                        int uid = int.Parse(command.Split(' ')[2]);
+                        await writer.WriteLineAsync($"* {uid} FETCH (UID {uid} BODY[TEXT]<0> {{5}}\r\nmail{uid})");
+                    }
                     else if (command.StartsWith("UID FETCH"))
                     {
                         bool full = command.Contains("ENVELOPE");
-                        int count = pass == 0 ? 2 : 1;
                         for (int uid = 1; uid <= count; uid++)
                         {
+                            if (pass == 0 && command.Split(' ')[2] != uid.ToString()) continue;
                             string flags = pass == 1 ? "\\Seen \\Flagged \\Answered $Forwarded" : "";
                             if (!full) await writer.WriteLineAsync($"* {uid} FETCH (UID {uid} FLAGS ({flags}))");
                             else
                             {
-                                string title = pass == 2 ? "Replacement mailbox" : "Message " + uid;
+                                string title = pass == 2 ? "Replacement mailbox " + uid : "Message " + uid;
                                 string headers = "Message-ID: <" + uid + "@example.test>\r\n\r\n";
                                 string envelope = $"(\"Thu, 03 Dec 2026 08:00:00 +0800\" \"{title}\" ((NIL NIL \"sender\" \"example.test\")) NIL NIL ((NIL NIL \"reader\" \"example.test\")) NIL NIL NIL \"<{uid}@example.test>\")";
-                                await writer.WriteAsync($"* {uid} FETCH (UID {uid} FLAGS ({flags}) INTERNALDATE \"03-Dec-2026 08:00:00 +0800\" ENVELOPE {envelope} BODYSTRUCTURE (\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" 5 1) BODY[HEADER.FIELDS (MESSAGE-ID)] {{{headers.Length}}}\r\n{headers})\r\n");
+                                await writer.WriteAsync($"* {uid} FETCH (UID {uid} FLAGS ({flags}) INTERNALDATE \"03-Dec-2026 08:00:00 +0800\" ENVELOPE {envelope} BODYSTRUCTURE (\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" {(pass == 4 ? 4194310 : 5)} 1) BODY[HEADER.FIELDS (MESSAGE-ID)] {{{headers.Length}}}\r\n{headers})\r\n");
                             }
                         }
                     }
@@ -153,16 +164,40 @@ internal static partial class Program
         ImapClient Client() => new() { ServerCertificateValidationCallback = (_, cert, _, _) => cert?.GetCertHashString() == certificate.GetCertHashString() };
         var endpoint = new MailEndpoint("127.0.0.1", port, "test", "test", false);
         var mailbox = new ServerMailbox(endpoint, endpoint, Client);
-        var first = await mailbox.ListAsync("Inbox", "", lifetime.Token);
+        var target = new Guid(SHA256.HashData(Encoding.UTF8.GetBytes("1:1:INBOX")).AsSpan(0, 16));
+        var published = new List<Guid>();
+        var first = await mailbox.ListAsync("Inbox", "", lifetime.Token,
+            batch => published.AddRange(batch.Select(item => item.Id)), prioritizedMessage: target);
+        Check(published.Count == 2 && published[0] == target && published.Distinct().Count() == 2,
+            "A notification opens the older target first without duplicating it in the backlog");
         Check(first.Count == 2 && first.All(message => !message.Read), "IMAP initially lists both unread messages");
         var second = await mailbox.ListAsync("Inbox", "", lifetime.Token);
         Check(second.Count == 1 && second[0].Id == first.Single(message => message.Subject == "Message 1").Id &&
             second[0].Read && second[0].Star && second[0].Replied && second[0].Forwarded,
             "Changes from another IMAP client reconcile flags and remove a remotely deleted or moved message");
         var third = await mailbox.ListAsync("Inbox", "", lifetime.Token);
-        Check(third.Count == 1 && third[0].Id != second[0].Id && third[0].Subject == "Replacement mailbox" && !third[0].Read,
+        var replacement = third.Single(message => message.Subject == "Replacement mailbox 1");
+        Check(third.Count == 3 && replacement.Id != second[0].Id && !replacement.Read,
             "A changed UIDVALIDITY invalidates old message identities rather than attaching old flags to new mail");
+        var ids = third.OrderBy(message => message.Subject).Select(message => message.Id).ToArray();
+        mailbox.NearbyMessages = [ids[1]];
+        var previews = new List<string>();
+        await foreach (var preview in mailbox.PrefetchContentsAsync(ids, lifetime.Token))
+        {
+            previews.Add(preview.Content.Body);
+            mailbox.NearbyMessages = [ids[2]];
+            Check(preview.Content.AttachmentList is { Count: 0 },
+                "Background preview uses the listed text part and attachment metadata");
+            var shared = await mailbox.LoadContentAsync(preview.Id, lifetime.Token);
+            Check(ReferenceEquals(shared, preview.Content), "Opening the active preview reuses the background download");
+        }
+        var found = await mailbox.ListAsync("Inbox", "needle", lifetime.Token);
+        Check(found.Count == 1, "IMAP body search verifies text beyond the preview limit");
         await server;
+        Check(previews.SequenceEqual(["mail2", "mail3", "mail1"]),
+            "Prefetch follows selection changes between messages and finishes the backlog once");
+        Check(commands.Count(command => command.Contains("BODYSTRUCTURE")) == 4,
+            "Prefetch does not request BODYSTRUCTURE again after listing");
         Check(commands.Where(command => command.Contains("HEADER.FIELDS")).All(command => command.Contains("BODY.PEEK[")),
             "Fetching protocol headers does not mark messages as read");
     }

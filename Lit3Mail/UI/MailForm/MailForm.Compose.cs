@@ -301,6 +301,13 @@ public partial class MailForm
             composeSession.SubmissionId, composeSession.DeliveryUncertain);
     }
 
+    // Persist the warning across restarts, but never associate edited content with an earlier Sent copy.
+    private ComposeDraft DraftForSave(ComposeDraft draft)
+    {
+        return draft.DeliveryUncertain && composeSession.CloseBaseline is { } original && !SameDraft(draft, original)
+            ? draft with { SubmissionId = null } : draft;
+    }
+
     private static bool SameDraft(ComposeDraft draft, ComposeDraft baseline) =>
         (draft with { Files = baseline.Files }) == baseline && draft.Files.SequenceEqual(baseline.Files);
 
@@ -774,6 +781,8 @@ public partial class MailForm
         {
             composeSession = failed.Session;
             RestoreDraft(failed.Draft);
+            if (failed.Draft.DeliveryUncertain)
+                composeSession.CloseBaseline = CaptureDraft();
             composeSession.OperationFailure = failed.Failure;
         }
         if (backgroundShutdown || composeSession.OperationFailure is not { } failure)
@@ -858,12 +867,14 @@ public partial class MailForm
                 MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
             return;
 
+        bool editedRetry = composeSession.DeliveryUncertain && DraftForSave(CaptureDraft()).SubmissionId is null;
         if (composeSession.DeliveryUncertain && ThemedPopup.Show(ComposeDialogOwner,
-            "The previous send may already have been delivered. Check Sent first. Lit3Mail will check for that message before retrying, but a missing Sent copy cannot prove it was not delivered. Retry anyway?",
+            editedRetry
+                ? "The previous version may already have been delivered. Check Sent first. Send this edited version as a new message?"
+                : "The previous send may already have been delivered. Check Sent first. Lit3Mail will check for that message before retrying, but a missing Sent copy cannot prove it was not delivered. Retry anyway?",
             "Delivery uncertain", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
             return;
-        if (composeSession.DeliveryUncertain && composeSession.CloseBaseline is { } previousDraft &&
-            !SameDraft(CaptureDraft(), previousDraft))
+        if (editedRetry)
         {
             // Edited content is a new submission; finding the old Sent copy must not discard these edits.
             composeSession.SubmissionId = null;
@@ -1144,7 +1155,7 @@ public partial class MailForm
         if (composeSession.OperationPending)
             return;
 
-        var snapshot = CaptureDraft();
+        var snapshot = DraftForSave(CaptureDraft());
         var quoteSource = composeSession.QuoteImageSource;
         bool showQuoteImages = ShowComposeQuoteImages;
         bool quoteResolved = false;

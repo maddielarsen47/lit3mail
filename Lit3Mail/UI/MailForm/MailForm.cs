@@ -1855,6 +1855,18 @@ public partial class MailForm : Form, IMessageFilter
         }
     }
 
+    private async Task SaveOpenedPreviewAsync(MailAccount account, MailSummary mail, string key, MailContent content)
+    {
+        // A completed download remains useful when the user immediately selects another row.
+        try
+        {
+            await Task.Run(() => WriteCachedBody(account, mail, key, content, completePreview: true),
+                mailboxLifetime.Token);
+        }
+        catch (OperationCanceledException) when (mailboxLifetime.IsCancellationRequested) { }
+        catch (ObjectDisposedException) when (mailboxLifetime.IsCancellationRequested) { }
+    }
+
     private void WriteCachedBody(MailAccount account, MailSummary summary, string connectionKey, MailContent content,
         bool completePreview = false)
     {
@@ -2421,6 +2433,19 @@ public partial class MailForm : Form, IMessageFilter
             return;
         }
         var mailbox = entry.Account.Mailbox;
+        if (mailbox is ServerMailbox cachingMailbox)
+        {
+            int index = messages.SelectedRows[0].Index;
+            var nearby = new List<Guid>(8);
+            for (int distance = 1; distance <= 4; distance++)
+            {
+                if (index + distance < messages.Rows.Count && messages.Rows[index + distance].Tag is MailSummary next)
+                    nearby.Add(next.Id);
+                if (index >= distance && messages.Rows[index - distance].Tag is MailSummary previous)
+                    nearby.Add(previous.Id);
+            }
+            cachingMailbox.NearbyMessages = nearby.ToArray();
+        }
         preview.Show();
         editDraft.Visible = entry.Folder == "Drafts" && !showingCachedFolder;
         moveMail.Enabled = deleteMail.Enabled = mailbox is not null;
@@ -2490,8 +2515,7 @@ public partial class MailForm : Form, IMessageFilter
             else if (mail.Attachments)
                 _ = LoadPreviewAttachmentsAsync(mailbox, mail.Id, request);
             if (connectionKey is not null && !content.PreviewTooLarge)
-                await Task.Run(() => WriteCachedBody(entry.Account, mail, connectionKey, content,
-                    completePreview: !string.IsNullOrEmpty(content.Html)), load.Token);
+                await SaveOpenedPreviewAsync(entry.Account, mail, connectionKey, content);
         }
         catch (OperationCanceledException) { }
         catch (Exception error)
