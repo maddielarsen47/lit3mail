@@ -20,20 +20,26 @@ public partial class MailForm
     }
 
     private void PopOutPreview(MailSummary? message = null, MailContent? fileContent = null, byte[]? originalEml = null)
+        => OpenPreviewWindow(message ?? PreviewMessage, fileContent, originalEml);
+
+    private void OpenPreviewWindow(MailSummary? mail, MailContent? fileContent = null, byte[]? originalEml = null,
+        FolderEntry? searchFolder = null)
     {
-        var mail = message ?? PreviewMessage;
         if (mail is null || backgroundShutdown)
             return;
 
         // Capture the message, account, content and permissions before selection changes.
-        var entry = fileContent is null ? SelectedFolder : null;
+        var entry = fileContent is null ? searchFolder ?? SelectedFolder : null;
         var mailbox = openedEml?.Id == mail.Id ? null : entry?.Account.Mailbox;
-        var content = fileContent ?? (PreviewMessage?.Id == mail.Id ? previewContent : null);
+        var content = fileContent ?? (entry == SelectedFolder && PreviewMessage?.Id == mail.Id ? previewContent : null);
         string? connectionKey = database is not null && entry is not null && openedEml?.Id != mail.Id &&
             (mailbox is ServerMailbox || mailbox is null) ? entry.Account.ConnectionKey() : null;
-        bool canLoad = mailbox is not null && !NetworkUnavailable() && (!showingCachedFolder ||
+        bool canLoad = mailbox is not null && !NetworkUnavailable() && (searchFolder is not null || !showingCachedFolder ||
             mailbox is ServerMailbox server && server.KnowsMessage(mail.Id));
-        var window = new PreviewWindow(mail, LoadContent, mailbox, ShouldShowRemoteContent(mail.Id),
+        bool showImages = searchFolder is null ? ShouldShowRemoteContent(mail.Id) :
+            preferredAutomaticRemoteContent && !MailFolders.IsSpamFolder(
+                searchFolder.Account.Counts.GetValueOrDefault(mail.Folder)?.LabelName ?? mail.Folder);
+        var window = new PreviewWindow(mail, LoadContent, mailbox, showImages,
             mailboxLifetime.Token, entry is not null && openedEml?.Id != mail.Id,
             entry?.Folder == "Drafts", CanMarkNotSpam(entry), RunAction, CloseMoveMenu, OpenAttachmentFileAsync,
             owner => ShowMessageProtocolsAsync(mail, entry?.Account, owner, owner.Content),
@@ -269,6 +275,10 @@ public partial class MailForm
             };
             details.SetContactToolTip(contactToolTip);
             var protocolDetails = new Button { Tag = ToolbarIcon.Info, AccessibleName = "Message details", AutoSize = true };
+            void FitDetailsButton() => protocolDetails.MinimumSize =
+                new Size(protocolDetails.MinimumSize.Width, MoveButton.Height);
+            MoveButton.SizeChanged += (_, _) => FitDetailsButton();
+            FitDetailsButton();
             hints.SetToolTip(protocolDetails, "Message details");
             foreach (string name in new[] { "Edit Draft", "Reply", "Reply All", "Forward", "Not spam", "Move", "Delete" })
             {

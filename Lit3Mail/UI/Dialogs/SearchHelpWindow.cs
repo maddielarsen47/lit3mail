@@ -20,7 +20,7 @@ internal sealed class SearchHelpWindow : Form
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 49));
         table.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 51));
         viewport.Controls.Add(table);
-        AddText("Search the current folder", true);
+        AddText("Search this folder or use Search All for this account", true);
         AddText("Combine filters with spaces. All filters must match for a search result to appear. Use quotes to match an exact phrase.");
         AddText("Fields", true);
         AddExample("from:alex@example.com", "Mail from this sender");

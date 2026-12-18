@@ -65,17 +65,24 @@ public partial class MailForm : Form, IMessageFilter
         PlaceholderText = "Search this folder", AccessibleName = "Search this folder",
         AccessibleDescription = "Filter messages in this folder. Press Escape to clear the search."
     };
-    private readonly Button clearSearch = new()
+    private readonly Button clearSearch = CreateClearSearchButton();
+    private static Button CreateClearSearchButton() => new()
     {
         Text = "Clear search", AccessibleName = "Clear search", Dock = DockStyle.Right,
         AutoSize = true, FlatStyle = FlatStyle.Flat, Visible = false
+    };
+    private readonly Button searchAll = new()
+    {
+        Text = "Search All", Dock = DockStyle.Right, AutoSize = true,
+        FlatStyle = FlatStyle.Flat, AccessibleDescription = "Search all folders in the current account"
     };
     private readonly Button searchHelp = new()
     {
         Text = "?", AccessibleName = "Search help", Dock = DockStyle.Right, Width = 28,
         FlatStyle = FlatStyle.Flat, TextAlign = ContentAlignment.MiddleCenter
     };
-    private readonly CheckBox exact = new()
+    private readonly CheckBox exact = CreateExactButton();
+    private static CheckBox CreateExactButton() => new()
     {
         Text = "Exact", AccessibleName = "Exact phrase search",
         AccessibleDescription = "Match the search words together as an exact phrase.",
@@ -118,10 +125,21 @@ public partial class MailForm : Form, IMessageFilter
         TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(12, 0, 12, 0),
         UseMnemonic = false, AccessibleName = "Active search filter", Visible = false
     };
-    private readonly Label searchStatus = new()
+    private const int SearchDelayMilliseconds = 300;
+    private readonly Button stopSearch = CreateStopSearchButton();
+    private static Button CreateStopSearchButton() => new()
     {
-        Text = "Searching...", Dock = DockStyle.Top, AutoSize = false, Height = 26,
-        Padding = new Padding(12, 0, 0, 4), Visible = false
+        Text = "Stop", AccessibleName = "Stop server search", Dock = DockStyle.Right,
+        AutoSize = true, FlatStyle = FlatStyle.Flat
+    };
+    private readonly Panel searchStatus = new()
+    {
+        Dock = DockStyle.Top, Visible = false
+    };
+    private readonly Label searchStatusText = new()
+    {
+        Text = "Searching server…", Dock = DockStyle.Fill, AutoEllipsis = true,
+        TextAlign = ContentAlignment.MiddleLeft
     };
     private readonly Panel searchBar = new()
     {
@@ -319,7 +337,7 @@ public partial class MailForm : Form, IMessageFilter
         activeSearch.Font = activeSearchFont;
         activeSearch.Disposed += (_, _) => activeSearchFont.Dispose();
         var searchStatusFont = new Font(uiFont, FontStyle.Italic);
-        searchStatus.Font = searchStatusFont;
+        searchStatusText.Font = searchStatusFont;
         searchStatus.Disposed += (_, _) => searchStatusFont.Dispose();
         var versionFont = new Font(uiFont, FontStyle.Italic);
         sidebarVersion.Font = versionFont;
@@ -440,12 +458,22 @@ public partial class MailForm : Form, IMessageFilter
         searchBar.Controls.Add(CreateTextField(search));
         searchBar.Controls.Add(clearSearch);
         searchBar.Controls.Add(exact);
+        searchBar.Controls.Add(searchAll);
+        hints.SetToolTip(searchAll, searchAll.AccessibleDescription);
+        searchAll.Click += (_, _) => ShowAccountSearch();
         searchBar.Controls.Add(searchHelp);
         hints.SetToolTip(searchHelp, "How to search mail");
         searchHelp.Click += (_, _) => SearchHelpWindow.ShowGuide(this);
         hints.SetToolTip(clearSearch, "Clear search (Escape in the search box)");
         hints.SetToolTip(exact, "Match an exact phrase");
         hints.SetToolTip(search, "Combine from:, to:, subject:, after:YYYY-MM-DD, before:YYYY-MM-DD, or date:YYYY-MM-DD..YYYY-MM-DD. Use quotes for exact phrases.");
+        // The search bar already supplies the gap above the Stop row.
+        var inset = searchBar.Padding;
+        searchStatus.Padding = new Padding(inset.Left, 0, inset.Right, inset.Bottom);
+        searchStatus.Height = searchBar.Height - inset.Top;
+        searchStatus.Controls.Add(searchStatusText);
+        searchStatus.Controls.Add(stopSearch);
+        hints.SetToolTip(stopSearch, "Stop searching the server and keep the results so far");
         mailPane.Panel1.Controls.Add(searchStatus);
         mailPane.Panel1.Controls.Add(activeSearch);
         mailPane.Panel1.Controls.Add(searchBar);
@@ -717,13 +745,7 @@ public partial class MailForm : Form, IMessageFilter
             search.Clear();
             search.Focus();
         };
-        exact.Click += (_, _) =>
-        {
-            string query = search.Text.Trim();
-            search.Text = MailSearch.ToggleExact(query);
-            search.Focus();
-            search.SelectionStart = search.TextLength;
-        };
+        exact.Click += (_, _) => ToggleExactSearch(search);
         checkMail.Click += async (_, _) =>
             await RequestMailCheckAsync();
         folders.DrawItem += DrawFolder;
@@ -913,6 +935,15 @@ public partial class MailForm : Form, IMessageFilter
         Application.AddMessageFilter(this);
     }
 
+    private static void ToggleExactSearch(TextBox input)
+    {
+        var edit = MailSearch.ToggleExact(input.Text, input.SelectionStart, input.SelectionLength);
+        input.Text = edit.Text;
+        input.Focus();
+        input.Select(edit.Start, edit.Length);
+        input.ScrollToCaret();
+    }
+
     private static Panel CreateTextField(TextBoxBase input)
     {
         var frame = new EntryFieldPanel
@@ -1061,8 +1092,11 @@ public partial class MailForm : Form, IMessageFilter
         if (messages.Parent is { } messageViewport)
             messageViewport.BackColor = surface;
         StyleButton(exact, chrome, ink, border, selectedBackground);
+        StyleButton(searchAll, chrome, ink, border, selectedBackground);
         StyleButton(searchHelp, chrome, ink, border, selectedBackground, autoSize: false);
         StyleButton(clearSearch, chrome, ink, border, selectedBackground);
+        StyleButton(stopSearch, chrome, ink, border, selectedBackground);
+        stopSearch.TextAlign = ContentAlignment.MiddleCenter;
         StyleButton(dismissComposeStatus, chrome, ink, border, selectedBackground);
         exact.TextAlign = ContentAlignment.MiddleCenter;
         exact.FlatAppearance.CheckedBackColor = selectedBackground;
@@ -1471,7 +1505,7 @@ public partial class MailForm : Form, IMessageFilter
         try
         {
             if (debounce)
-                await Task.Delay(300, token);
+                await Task.Delay(SearchDelayMilliseconds, token);
 
             await LoadTooltipContactsAsync(entry.Account, token);
             token.ThrowIfCancellationRequested();
@@ -1517,19 +1551,54 @@ public partial class MailForm : Form, IMessageFilter
                 return;
             }
 
-            searchStatus.Visible = mailbox is ServerMailbox && !string.IsNullOrWhiteSpace(query);
-            var folderMail = mailbox switch
+            // Stop cancels only the server request. Let any local cache read finish.
+            using var serverSearch = !string.IsNullOrWhiteSpace(query) && MailSearch.Parse(query) is { Valid: true, IsEmpty: false }
+                ? CancellationTokenSource.CreateLinkedTokenSource(token) : null;
+            var requestToken = serverSearch?.Token ?? token;
+            void StopServerSearch(object? sender, EventArgs args)
             {
-                ServerMailbox server =>
-                    await server.ListAsync(folder, query, token, PublishBatch, prioritizedMessage: reminderMessage,
-                        cachedSearchMatches: cachedSearch, summaryLoadingChanged: loading =>
+                if (ReferenceEquals(folderLoad, load))
+                {
+                    searchStatus.Hide();
+                    serverSearch!.Cancel();
+                }
+            }
+            if (serverSearch is not null)
+            {
+                stopSearch.Click += StopServerSearch;
+                searchStatus.Show();
+            }
+            IReadOnlyList<MailSummary> folderMail;
+            try
+            {
+                folderMail = mailbox switch
+                {
+                    ServerMailbox server =>
+                        await server.ListAsync(folder, query, requestToken, batch =>
                         {
-                            progressDeadline.ReportProgress();
-                            summaryLoadingChanged?.Invoke(loading);
-                        }, summaryProgress: summaryProgress),
-                null => [],
-                _ => await mailbox.ListAsync(folder, query, token)
-            };
+                            if (!requestToken.IsCancellationRequested)
+                                PublishBatch(batch);
+                        }, prioritizedMessage: reminderMessage,
+                            cachedSearchMatches: cachedSearch, summaryLoadingChanged: loading =>
+                            {
+                                progressDeadline.ReportProgress();
+                                summaryLoadingChanged?.Invoke(loading);
+                            }, summaryProgress: summaryProgress),
+                    _ => await mailbox.ListAsync(folder, query, requestToken)
+                };
+                requestToken.ThrowIfCancellationRequested();
+            }
+            catch (Exception) when (requestToken.IsCancellationRequested && !token.IsCancellationRequested)
+            {
+                await cachedSearch;
+                return;
+            }
+            finally
+            {
+                stopSearch.Click -= StopServerSearch;
+                if (ReferenceEquals(folderLoad, load) && !IsDisposed)
+                    searchStatus.Hide();
+            }
             await cachedSearch;
             token.ThrowIfCancellationRequested();
             if (IsDisposed)
@@ -1537,7 +1606,6 @@ public partial class MailForm : Form, IMessageFilter
 
             entry.Account.ConnectionFailed = false;
             UpdateOfflineIndicator();
-            searchStatus.Hide();
             if (batchStatus.Text == SavedMessagesStatus)
                 batchBar.Hide();
             var current = SelectedMessage;
@@ -1554,6 +1622,12 @@ public partial class MailForm : Form, IMessageFilter
                     preserveScrollAnchor: (!debounce && !clearingSearch) || receivedBatch || seededSearch,
                     preserveSelection: seededSearch);
             loadedUnfilteredFolder = string.IsNullOrWhiteSpace(query) ? entry : null;
+            if (reminderMessage is { } targetId && folderMail.Any(mail => mail.Id == targetId))
+            {
+                reminderPreview = SelectReminderMessageAsync(targetId);
+                reminderSelected = true;
+                current = SelectedMessage;
+            }
             var displayed = SelectedMessage;
             bool keepPreview = current?.Id == displayed?.Id && (reminderSelected ||
                 seededSearch && current is not null && (previewContent is not null || previewLoad is not null) ||
@@ -2297,37 +2371,42 @@ public partial class MailForm : Form, IMessageFilter
         var padding = style.Padding;
         var bounds = Rectangle.FromLTRB(e.CellBounds.Left + padding.Left + 2,
             e.CellBounds.Top, e.CellBounds.Right - padding.Right - 2, e.CellBounds.Bottom);
-        var flags = TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter |
-            TextFormatFlags.NoPadding | TextFormatFlags.PreserveGraphicsClipping;
         var font = style.Font ?? messages.Font;
         var arrowFont = messages.ColumnHeadersDefaultCellStyle.Font ?? messages.Font;
-        var ink = style.ForeColor;
-        string arrow = direction == SortOrder.Ascending ? "▲" : "▼";
-        int arrowWidth = TextRenderer.MeasureText(graphics, arrow, arrowFont, Size.Empty, flags).Width;
-        if (bounds.Width < arrowWidth)
-            return;
-
         e.Paint(e.ClipBounds, e.PaintParts & ~DataGridViewPaintParts.ContentForeground);
         var state = graphics.Save();
         try
         {
             graphics.IntersectClip(Rectangle.Intersect(e.CellBounds, e.ClipBounds));
-            var arrowBounds = new Rectangle(bounds.Right - arrowWidth, bounds.Top, arrowWidth, bounds.Height);
-            TextRenderer.DrawText(graphics, arrow, arrowFont, arrowBounds, ink, flags);
-            bounds.Width -= arrowWidth + padding.Right;
-            if (bounds.Width > 0)
-            {
-                if (style.Alignment == DataGridViewContentAlignment.MiddleCenter)
-                    flags |= TextFormatFlags.HorizontalCenter;
-                TextRenderer.DrawText(graphics, e.FormattedValue as string ?? "", font,
-                    bounds, ink, flags | TextFormatFlags.EndEllipsis);
-            }
+            DrawColumnHeading(graphics, bounds, e.FormattedValue as string ?? "", font, arrowFont,
+                style.ForeColor, direction, style.Alignment == DataGridViewContentAlignment.MiddleCenter);
         }
         finally
         {
             graphics.Restore(state);
         }
         e.Handled = true;
+    }
+
+    private static void DrawColumnHeading(Graphics graphics, Rectangle bounds, string text, Font font,
+        Font arrowFont, Color ink, SortOrder direction, bool centered = false)
+    {
+        var flags = TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter |
+            TextFormatFlags.NoPadding | TextFormatFlags.PreserveGraphicsClipping;
+        if (direction != SortOrder.None)
+        {
+            string arrow = direction == SortOrder.Ascending ? "▲" : "▼";
+            int width = TextRenderer.MeasureText(graphics, arrow, arrowFont, Size.Empty, flags).Width;
+            if (bounds.Width < width)
+                return;
+            var arrowBounds = new Rectangle(bounds.Right - width, bounds.Top, width, bounds.Height);
+            TextRenderer.DrawText(graphics, arrow, arrowFont, arrowBounds, ink, flags);
+            bounds.Width -= width + 4;
+        }
+        if (centered)
+            flags |= TextFormatFlags.HorizontalCenter;
+        if (bounds.Width > 0)
+            TextRenderer.DrawText(graphics, text, font, bounds, ink, flags | TextFormatFlags.EndEllipsis);
     }
 
     private void PaintFlagIcon(object? sender, DataGridViewCellPaintingEventArgs e)

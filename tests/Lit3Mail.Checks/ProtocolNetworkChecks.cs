@@ -100,7 +100,7 @@ internal static partial class Program
         var commands = new List<string>();
         var server = Task.Run(async () =>
         {
-            for (int pass = 0; pass < 5; pass++)
+            for (int pass = 0; pass < 6; pass++)
             {
                 using var socket = await listener.AcceptTcpClientAsync(lifetime.Token);
                 await using var stream = new SslStream(socket.GetStream(), false);
@@ -108,7 +108,7 @@ internal static partial class Program
                 using var reader = new StreamReader(stream, Encoding.ASCII, leaveOpen: true);
                 await using var writer = new StreamWriter(stream, Encoding.ASCII, leaveOpen: true) { NewLine = "\r\n", AutoFlush = true };
                 await writer.WriteLineAsync("* OK [CAPABILITY IMAP4rev1] Test IMAP");
-                int count = pass switch { 0 => 2, 1 or 4 => 1, _ => 3 };
+                int count = pass switch { 0 => 2, 1 or 4 or 5 => 1, _ => 3 };
                 while (await reader.ReadLineAsync(lifetime.Token) is { } line)
                 {
                     commands.Add(line);
@@ -193,6 +193,11 @@ internal static partial class Program
         }
         var found = await mailbox.ListAsync("Inbox", "needle", lifetime.Token);
         Check(found.Count == 1, "IMAP body search verifies text beyond the preview limit");
+        using (var search = mailbox.CreateAccountSearch())
+        {
+            var confirmed = await search.SearchAsync("Inbox", MailSearch.Parse("needle"), found, lifetime.Token);
+            Check(confirmed.Single() == found.Single(), "Search All reuses a live cached match without another IMAP fetch");
+        }
         await server;
         Check(previews.SequenceEqual(["mail2", "mail3", "mail1"]),
             "Prefetch follows selection changes between messages and finishes the backlog once");

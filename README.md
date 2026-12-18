@@ -60,12 +60,13 @@ Lit3Mail. Use that App Password in both password fields. New accounts default to
   dismiss them or return to Lit3Mail. Turn them off per account under
   **Desktop notifications** in Settings.
   Notifications also appear while Lit3Mail is focused.
-- **Search** filters the current folder in view only. Click **?** beside the search
-  field for examples. Combine `from:`, `to:`, `subject:`, `after:YYYY-MM-DD`,
-  `before:YYYY-MM-DD`, or `date:YYYY-MM-DD..YYYY-MM-DD` with spaces. All filters
-  must match for a search result to appear. `after:` includes its date; `before:` excludes its date; `date:`
-  ranges include both endpoints. Quotes match exact phrases, for example
-  `subject:"Project update"`. Local and server results use the same filters.
+- **Search** filters the current folder. Choose **Search All** to search every folder
+  and label in the current account. Cached matches appear first. The server
+  check adds new matches and removes messages that have moved or been deleted.
+  Double-click a result to open it in a separate window while keeping your
+  search results open. Offline searches use cached
+  messages only. Click **?** beside the search
+  field for techniques and examples. Local and server results use the same filters.
 - Gmail labels exposed over IMAP appear after the standard folders, marked
   with an asterisk. Lit3Mail skips **All Mail**, **Important**, and **Starred**.
   To make another label available, enable **Show in IMAP** for it

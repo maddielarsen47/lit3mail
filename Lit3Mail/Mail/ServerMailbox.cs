@@ -351,6 +351,30 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
         // Large search sections use the same temporary-file backing as attachments.
         using var client = imapClientFactory?.Invoke() ?? new AttachmentImapClient();
         await ConnectAsync(client, incoming, token);
+        return await SearchFolderAsync(client, folder, parsed, token, publishBatch, cachedSearchMatches);
+    }
+
+    internal AccountSearch CreateAccountSearch() =>
+        new(this, imapClientFactory?.Invoke() ?? new AttachmentImapClient(), incoming);
+
+    internal sealed class AccountSearch(ServerMailbox mailbox, ImapClient client, MailEndpoint endpoint) : IDisposable
+    {
+        public async Task<IReadOnlyList<MailSummary>> SearchAsync(string folder, MailSearch.Query query,
+            IReadOnlyList<MailSummary> cached, CancellationToken token)
+        {
+            if (!client.IsConnected)
+                await mailbox.ConnectAsync(client, endpoint, token);
+            return await mailbox.SearchFolderAsync(client, folder, query, token, null, Task.FromResult(cached),
+                reuseCachedMatches: true);
+        }
+
+        public void Dispose() => client.Dispose();
+    }
+
+    private async Task<IReadOnlyList<MailSummary>> SearchFolderAsync(ImapClient client, string folder,
+        MailSearch.Query parsed, CancellationToken token, Action<IReadOnlyList<MailSummary>>? publishBatch,
+        Task<IReadOnlyList<MailSummary>>? cachedSearchMatches, bool reuseCachedMatches = false)
+    {
         var remote = await ResolveFolderAsync(client, folder, token);
         if (remote is null)
             return [];
@@ -364,6 +388,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
         const int FirstBatchSize = 50;
         var criteria = parsed.ServerCriteria();
         var uids = (await remote.SearchAsync(criteria, token)).ToList();
+        var confirmed = new List<MailSummary>();
         if (cachedSearchMatches is not null)
         {
             var cachedMatches = await cachedSearchMatches;
@@ -377,9 +402,23 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
                 var live = await remote.SearchAsync(SearchQuery.All, token);
                 uids.AddRange(live.Where(uid => missing.Contains(MessageIdFor(remote, uid))));
             }
+            if (reuseCachedMatches && cachedMatches.Count > 0)
+            {
+                // The ID includes the folder, UIDVALIDITY and UID. A live match has immutable
+                // message content, so Search All need not download its headers or body again.
+                var byId = cachedMatches.ToDictionary(mail => mail.Id);
+                uids.RemoveAll(uid =>
+                {
+                    if (!byId.TryGetValue(MessageIdFor(remote, uid), out var match))
+                        return false;
+                    RegisterMessage(remote, uid);
+                    confirmed.Add(match);
+                    return true;
+                });
+            }
         }
         if (uids.Count == 0)
-            return [];
+            return confirmed;
         if (publishBatch is not null)
         {
             var results = new List<MailSummary>();
@@ -398,8 +437,9 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
             return results;
         }
         var summaries = await remote.FetchAsync(uids, request, token);
-        return await FilterSearchResultsAsync(remote, summaries,
+        var fresh = await FilterSearchResultsAsync(remote, summaries,
             ConvertSummaries(remote, folder, summaries, LocalDatabase.FolderCacheLimit), parsed, token);
+        return confirmed.Count == 0 ? fresh : [.. confirmed, .. fresh];
     }
 
     private static async Task<MailSummary[]> FilterSearchResultsAsync(IMailFolder folder, IList<IMessageSummary> fetched,

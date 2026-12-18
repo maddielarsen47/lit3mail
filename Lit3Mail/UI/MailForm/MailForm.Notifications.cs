@@ -214,26 +214,31 @@ public partial class MailForm
             if (!mailLayout.Visible || settingsPage.Visible || account is null)
                 return;
 
-            suppressSearchReload = true;
-            try { search.Clear(); }
-            finally { suppressSearchReload = false; }
-
-            if (!DefaultFolders.Contains(folder) && !account.Counts.ContainsKey(folder) && account.Mailbox is { } mailbox)
-                await RefreshFolderCounts(account, mailbox, false, mailboxLifetime.Token);
-            var destination = new FolderEntry(account, folder);
-            pendingReminderMessage = messageId is { } target ? (destination, target) : null;
-            if (messageId is not null)
-            {
-                messages.CurrentCell = null;
-                messages.ClearSelection();
-                selectionMade = false;
-                selectedMessageId = null;
-            }
-            if (SelectedFolder == destination)
-                await ShowFolder(SelectedMessage, showRefreshStatus: true, prioritizeCurrentFolder: true);
-            else
-                SelectFolder(account, folder);
+            await OpenFolderMessageAsync(account, folder, messageId);
         });
+    }
+
+    private async Task OpenFolderMessageAsync(MailAccount account, string folder, Guid? messageId)
+    {
+        suppressSearchReload = true;
+        try { search.Clear(); }
+        finally { suppressSearchReload = false; }
+
+        if (!DefaultFolders.Contains(folder) && !account.Counts.ContainsKey(folder) && account.Mailbox is { } mailbox)
+            await RefreshFolderCounts(account, mailbox, false, mailboxLifetime.Token);
+        var destination = new FolderEntry(account, folder);
+        pendingReminderMessage = messageId is { } target ? (destination, target) : null;
+        if (messageId is not null)
+        {
+            messages.CurrentCell = null;
+            messages.ClearSelection();
+            selectionMade = false;
+            selectedMessageId = null;
+        }
+        if (SelectedFolder == destination)
+            await ShowFolder(SelectedMessage, showRefreshStatus: true, prioritizeCurrentFolder: true);
+        else
+            SelectFolder(account, folder);
     }
 
     private async Task MarkReminderReadAsync(Guid? accountId, Guid? messageId, string folder)

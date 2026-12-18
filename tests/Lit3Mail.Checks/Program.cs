@@ -961,9 +961,11 @@ internal static partial class Program
         using var store = new LocalDatabase(Path.Combine(folder, "search.db"));
         store.LoadAccounts();
         var account = Guid.NewGuid();
-        store.SaveAccounts([new AccountSettings(account, "Alex", "alex@example.com", "", "", "",
+        var settings = new AccountSettings(account, "Alex", "alex@example.com", "", "", "",
             "imap.example.test", 993, "alex", false, "smtp.example.test", 465, "alex", false,
-            true, 0, "Alex", true, true, true, true, false)], []);
+            true, 0, "Alex", true, true, true, true, false);
+        var other = settings with { Id = Guid.NewGuid(), Email = "other@example.com", Position = 1 };
+        store.SaveAccounts([settings, other], []);
         var exact = new MailSummary(Guid.NewGuid(), "Sent", true, false, false, "Re: Project update", "Sam",
             new DateTime(2026, 11, 15), "alex@example.com", "sam@example.com", "other@example.com", "reply@example.com");
         var bodyOnly = exact with { Id = Guid.NewGuid(), Subject = "Something else" };
@@ -984,6 +986,218 @@ internal static partial class Program
         Check(ids.Select(mail => mail.Id).SequenceEqual([exact.Id]), "Combined sender, recipient, exact subject and dates match only qualifying cached emails");
         Check(store.SearchFolderCache(account, "Sent", "search", "\"Project update\"", CancellationToken.None).Any(mail => mail.Id == bodyOnly.Id),
             "General phrase search can match the body while subject filters cannot");
+        var custom = exact with { Id = Guid.NewGuid(), Folder = "Projects/Active" };
+        store.SaveFolderCache(account, custom.Folder, "search", [custom]);
+        store.SaveFolderCache(other.Id, "Inbox", "search", [exact with { Id = Guid.NewGuid(), Folder = "Inbox" }]);
+        store.SaveFolderCache(account, "Trash", "old-key", [exact with { Id = Guid.NewGuid(), Folder = "Trash" }]);
+        Task.Run(async () =>
+        {
+            var counts = new Dictionary<string, FolderCount> { [custom.Folder] = new(0, 1, "Active") };
+            var found = new List<Guid>();
+            var visited = new List<string>();
+            bool serverPhase = false;
+            await foreach (var batch in MailForm.SearchAccountAsync(account, "search", counts, store, null,
+                "from:alex@example.com \"Project update\" date:2026-11-15", (_, live) => serverPhase |= live, CancellationToken.None))
+            {
+                visited.Add(batch.Title);
+                found.AddRange(batch.Matches.Select(mail => mail.Id));
+            }
+            Check(!serverPhase, "Offline Search All stays in the cache phase");
+            Check(visited.SequenceEqual(["Inbox", "Sent", "Drafts", "Archive", "Trash", "Active"]) &&
+                found.Count == 3 && found.ToHashSet().SetEquals([exact.Id, bodyOnly.Id, custom.Id]),
+                "Search All includes custom folders and body matches only for the current account and connection");
+
+            var slow = new SlowCountsMailbox();
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+            var batches = new List<MailForm.SearchBatch>();
+            await foreach (var batch in MailForm.SearchAccountAsync(account, "search", counts, store, slow,
+                "\"Project update\"", (_, _) => { }, timeout.Token, slow.Completion.Task))
+            {
+                batches.Add(batch);
+                if (batch.Folder == custom.Folder)
+                    slow.Completion.TrySetResult(counts);
+            }
+            Check(batches.Count == 12 && batches[5].Matches.Single().Id == custom.Id &&
+                batches.Skip(6).All(batch => !batch.Failed && batch.Matches.Count == 0),
+                "Cached results across all folders precede slow discovery and live results replace stale hits");
+        }).GetAwaiter().GetResult();
+        using (var dialog = new Form { Padding = new Padding(12), ClientSize = new Size(900, 520) })
+        {
+            var (input, _, results, _, toggle, _) = MailForm.BuildSearchAllControls(dialog);
+            _ = results.Handle;
+            var middle = new ListViewItem(custom.Subject) { Tag = custom };
+            results.BeginUpdate();
+            results.Items.AddRange(new[] { new ListViewItem(earlier.Subject) { Tag = earlier },
+                new ListViewItem(later.Subject) { Tag = later } });
+            results.EndUpdate();
+            results.Items[1].Selected = true;
+            results.BeginUpdate();
+            results.Items.AddRange(new[] { middle });
+            results.EndUpdate();
+            Check(results.Items.Cast<ListViewItem>().Select(item => item.Tag).SequenceEqual([later, custom, earlier])
+                && results.Items[2].Selected, "Search All interleaves folders newest first and retains selection");
+            void ClickHeader(int column) => typeof(ListView).GetMethod("OnColumnClick", Instance)!
+                .Invoke(results, [new ColumnClickEventArgs(column)]);
+            MailSummary FirstResult() => (MailSummary)results.Items[0].Tag!;
+            ClickHeader(3);
+            Check(FirstResult() == earlier, "Clicking Date switches to oldest first");
+            results.Items.Clear();
+            results.Items.Add(new ListViewItem(new[] { "Zulu", "Alex", "Sent", "" }) { Tag = earlier });
+            results.Items.Add(new ListViewItem(new[] { "alpha", "Sam", "Inbox", "" }) { Tag = later });
+            foreach (int column in new[] { 0, 1, 2 })
+            {
+                ClickHeader(column);
+                Check(FirstResult() == (column == 1 ? earlier : later), $"{results.Columns[column].Text} sorts A to Z");
+                ClickHeader(column);
+                Check(FirstResult() == (column == 1 ? later : earlier), $"{results.Columns[column].Text} reverses on a second click");
+            }
+            results.Items.Add(new ListViewItem(new[] { "Beta", "Ben", "Trash", "" }) { Tag = custom });
+            Check(FirstResult() == custom, "New results respect the selected folder sort");
+            ClickHeader(3);
+            Check(FirstResult() == later, "Returning to Date restores newest first");
+            foreach (int width in new[] { 900, 550, 1150 })
+            {
+                dialog.ClientSize = new Size(width, 520);
+                var field = input.Parent!;
+                Check(field.Top == toggle.Top && field.Bottom == toggle.Bottom && field.Right == toggle.Left &&
+                    toggle.Right == toggle.Parent!.ClientSize.Width &&
+                    toggle.Parent.Bottom == results.Top && toggle.Bottom < toggle.Parent.Height &&
+                    results.Columns.Cast<ColumnHeader>().Sum(column => column.Width) == results.ClientSize.Width,
+                    $"Search All aligns the field and button and fills the results width at {width}px");
+            }
+        }
+        using (var form = new MailForm(store))
+        {
+            _ = form.Handle;
+            var searchBox = (TextBox)typeof(MailForm).GetField("search", Instance)!.GetValue(form)!;
+            var exactButton = (CheckBox)typeof(MailForm).GetField("exact", Instance)!.GetValue(form)!;
+            void ToggleExact() => typeof(CheckBox).GetMethod("OnClick", Instance)!.Invoke(exactButton, [EventArgs.Empty]);
+            ToggleExact();
+            Check(exactButton.Checked && searchBox.Text == "\"\"" && searchBox.SelectionStart == 1,
+                "Exact places the caret inside an empty phrase");
+            ToggleExact();
+            Check(!exactButton.Checked && searchBox.TextLength == 0, "Exact removes empty quotes without nesting them");
+            searchBox.Text = "annual leave";
+            searchBox.Select(4, 0);
+            ToggleExact();
+            Check(searchBox.Text == "\"annual leave\"" && searchBox.SelectionStart == 5,
+                "Exact keeps the caret inside the same word after adding quotes");
+            ToggleExact();
+            Check(searchBox.SelectionStart == 4, "Removing quotes restores the caret inside the word");
+            searchBox.Select(searchBox.TextLength, 0);
+            ToggleExact();
+            Check(searchBox.SelectionStart == searchBox.TextLength - 1, "Exact keeps the end caret inside the closing quote");
+            searchBox.Clear();
+            var accounts = (System.Collections.IList)typeof(MailForm).GetField("accounts", Instance)!.GetValue(form)!;
+            var entryType = typeof(MailForm).GetNestedType("FolderEntry", BindingFlags.NonPublic)!;
+            var inbox = Activator.CreateInstance(entryType, Instance, null, [accounts[0], "Inbox"], null)!;
+            var selection = typeof(MailForm).GetField("selectedFolder", Instance)!;
+            selection.SetValue(form, inbox);
+            typeof(MailForm).GetMethod("ShowAccountSearch", Instance)!.Invoke(form, null);
+            var searchWindow = form.OwnedForms.Single(window => window.Text.StartsWith("Search All"));
+            var list = searchWindow.Controls.OfType<ListView>().Single();
+            var bar = searchWindow.Controls.OfType<Panel>().Single(panel => panel.Dock == DockStyle.Top);
+            var input = bar.Controls.OfType<Panel>().Single().Controls.OfType<TextBox>().Single();
+            var toggle = bar.Controls.OfType<CheckBox>().Single();
+            var clear = bar.Controls.OfType<Button>().Single(button => button.Text == "Clear search");
+            input.Text = "annual leave";
+            input.Select(7, 5);
+            typeof(CheckBox).GetMethod("OnClick", Instance)!.Invoke(toggle, [EventArgs.Empty]);
+            Check(toggle.Checked && input.Text == "\"annual leave\"" && input.SelectedText == "leave" &&
+                clear.Visible && input.Parent!.Right == clear.Left && clear.Right == toggle.Left,
+                "Search All preserves selected text and shows adjacent Clear search and Exact buttons");
+            list.Items.Add(new ListViewItem("Old match") { Tag = exact });
+            clear.PerformClick();
+            Check(!toggle.Checked && !clear.Visible && input.TextLength == 0 && list.Items.Count == 0 &&
+                input.Parent!.Right == toggle.Left, "Clear search resets Search All and reclaims the button width");
+            var accountStop = searchWindow.Controls.OfType<Panel>().Single(panel => panel.Dock == DockStyle.Bottom)
+                .Controls.OfType<Button>().Single();
+            Check(!accountStop.Visible && searchWindow.AcceptButton is null &&
+                !bar.Controls.OfType<Button>().Any(button => button.Text == "Search"),
+                "Idle Search All has no Search button or visible Stop button");
+            var uiAccount = accounts[0]!;
+            var accountType = uiAccount.GetType();
+            var accountId = (Guid)accountType.GetProperty("Id")!.GetValue(uiAccount)!;
+            var connectionKey = (string)accountType.GetMethod("ConnectionKey")!.Invoke(uiAccount, null)!;
+            store.SaveFolderCache(accountId, "Inbox", connectionKey,
+                [exact with { Folder = "Inbox", Subject = "Annual leave" }]);
+            var requests = new List<(string Query, CancellationToken Token)>();
+            var slowMailbox = new SlowCountsMailbox
+            {
+                ListHandler = async (query, token) =>
+                {
+                    requests.Add((query, token));
+                    await Task.Delay(Timeout.Infinite, token);
+                    return [];
+                }
+            };
+            slowMailbox.Completion.SetResult(new Dictionary<string, FolderCount>());
+            accountType.GetProperty("Mailbox")!.SetValue(uiAccount, slowMailbox);
+            void WaitForRequest(int count)
+            {
+                var watch = Stopwatch.StartNew();
+                while (requests.Count < count && watch.Elapsed < TimeSpan.FromSeconds(5))
+                {
+                    Application.DoEvents();
+                    Thread.Sleep(5);
+                }
+            }
+            input.Text = "annual";
+            input.Text = "annual leave";
+            Check(!accountStop.Visible, "Search All hides Stop while typing");
+            WaitForRequest(1);
+            Check(requests.Count == 1 && requests[0].Query == "annual leave" && !input.ReadOnly &&
+                accountStop.Visible && list.Items.Count == 1 && list.Items[0].Text == "Annual leave",
+                "Typing searches only the latest query and shows cached results while the server is pending");
+            input.Text = "changed";
+            Check(requests[0].Token.IsCancellationRequested && list.Items.Count == 0 && !accountStop.Visible,
+                "Editing Search All cancels the preceding server request and clears stale results");
+            WaitForRequest(2);
+            Check(requests.Count == 2 && requests[1].Query == "changed", "Search All restarts without pressing Enter");
+            clear.PerformClick();
+            Application.DoEvents();
+            Check(requests[1].Token.IsCancellationRequested && !accountStop.Visible && !input.ReadOnly &&
+                input.TextLength == 0 && list.Items.Count == 0,
+                "Clear search cancels an active search and leaves the box ready to type");
+            input.Text = "annual leave";
+            WaitForRequest(3);
+            accountStop.PerformClick();
+            Application.DoEvents();
+            Check(requests.Count == 3 && requests[2].Token.IsCancellationRequested && !accountStop.Visible &&
+                list.Items.Count == 1 && input.Text == "annual leave", "Stop hides immediately and preserves cached matches");
+            clear.PerformClick();
+            accountType.GetProperty("Mailbox")!.SetValue(uiAccount, null);
+            var draft = exact with { Folder = "Drafts", Subject = "Search result draft" };
+            list.Items.Add(new ListViewItem(draft.Subject) { Tag = draft }).Selected = true;
+            typeof(ListView).GetMethod("OnItemActivate", Instance)!.Invoke(list, [EventArgs.Empty]);
+            var preview = form.OwnedForms.Single(window => window.Text.StartsWith(draft.Subject));
+            var actions = (FlowLayoutPanel)preview.GetType().GetField("actions", Instance)!.GetValue(preview)!;
+            Check(searchWindow.Visible && preview.Visible && selection.GetValue(form) == inbox &&
+                actions.Controls.OfType<Button>().Any(button => button.Visible && button.Tag as string == "Edit Draft"),
+                "Opening a Search All result uses its own folder in a new window and keeps search and Inbox intact");
+            var info = actions.Controls.OfType<Button>().Single(button => button.AccessibleName == "Message details");
+            var move = actions.Controls.OfType<Button>().Single(button => button.Tag as string == "Move");
+            Check(info.Height == move.Height && info.Top == move.Top, "Message details matches the action button height");
+            preview.Close();
+            searchWindow.Close();
+            accountType.GetProperty("Mailbox")!.SetValue(uiAccount, slowMailbox);
+            searchBox.Text = "folder search";
+            WaitForRequest(4);
+            var stop = (Button)typeof(MailForm).GetField("stopSearch", Instance)!.GetValue(form)!;
+            var searchBar = (Panel)typeof(MailForm).GetField("searchBar", Instance)!.GetValue(form)!;
+            var statusRow = stop.Parent!;
+            statusRow.PerformLayout();
+            Check(statusRow.ClientSize.Width - stop.Right == searchBar.Padding.Right &&
+                stop.Height == searchBar.DisplayRectangle.Height &&
+                statusRow.ClientSize.Height - stop.Bottom == searchBar.Padding.Bottom &&
+                stop.TextAlign == ContentAlignment.MiddleCenter &&
+                statusRow.Controls.OfType<Label>().Single().Right == stop.Left,
+                "Folder Stop aligns with the search controls and leaves space below the button");
+            typeof(Button).GetMethod("OnClick", Instance)!.Invoke(stop, [EventArgs.Empty]);
+            Application.DoEvents();
+            Check(requests.Count == 4 && requests[3].Token.IsCancellationRequested &&
+                searchBox.Text == "folder search", "Folder Stop cancels the server request without clearing the filter");
+        }
         var dates = MailSearch.Parse("date:2026-11-01..2026-11-30");
         Check(dates.MatchesHeaders(exact with { Date = new DateTime(2026, 11, 1) }) &&
             dates.MatchesHeaders(exact with { Date = new DateTime(2026, 11, 30, 23, 59, 59) }) && !dates.MatchesHeaders(later),
@@ -1005,6 +1219,16 @@ internal static partial class Program
         Check(MailSearch.RelatedSubject("Re: Fwd: ") == "",
             "Prefix-only subjects do not produce a search phrase");
         var toggled = MailSearch.Parse(MailSearch.ToggleExact("subject:\"Project update\" date:2026-11-01..2026-11-30"));
+        const string fields = "from:alex date:2026-11-01 subject:leave";
+        var edit = MailSearch.ToggleExact(fields, fields.IndexOf("leave", StringComparison.Ordinal), 5);
+        Check(edit.Text == "from:\"alex\" date:2026-11-01 subject:\"leave\"" &&
+            edit.Text.Substring(edit.Start, edit.Length) == "leave" &&
+            MailSearch.ToggleExact(edit.Text, edit.Start, edit.Length) == (fields, fields.Length - 5, 5),
+            "Exact tracks both selection boundaries across multiple filters and leaves dates in place");
+        const string pathQuery = @"work\leave";
+        var quotedPath = MailSearch.ToggleExact(pathQuery, 5, 0);
+        Check(quotedPath.Start == 7 && MailSearch.ToggleExact(quotedPath.Text, quotedPath.Start, 0) == (pathQuery, 5, 0),
+            "Exact accounts for escaped backslashes before the caret");
         Check(toggled.Valid && toggled.Terms.All(term => term.Field == "subject") && toggled.Dates.Count == 1,
             "Exact toggle preserves field scope and date ranges");
         Check(MailSearch.Parse("https://example.test").Terms.Single().Field == "", "Unrecognized prefixes remain ordinary search text");
@@ -1194,7 +1418,9 @@ internal static partial class Program
         public Task<IReadOnlyDictionary<string, FolderCount>> GetFolderCountsAsync(CancellationToken token) =>
             CountsHandler?.Invoke(token) ?? Completion.Task.WaitAsync(token);
         public Task<bool> HasUnreadArrivalsAsync(DateTimeOffset since, CancellationToken token) => Task.FromResult(false);
-        public Task<IReadOnlyList<MailSummary>> ListAsync(string folder, string query, CancellationToken token) => Task.FromResult<IReadOnlyList<MailSummary>>([]);
+        public Func<string, CancellationToken, Task<IReadOnlyList<MailSummary>>>? ListHandler { get; init; }
+        public Task<IReadOnlyList<MailSummary>> ListAsync(string folder, string query, CancellationToken token) =>
+            ListHandler?.Invoke(query, token) ?? Task.FromResult<IReadOnlyList<MailSummary>>([]);
         public Task<MailContent> LoadContentAsync(Guid id, CancellationToken token) => throw new NotSupportedException();
         public Task<IReadOnlyList<MailAttachmentInfo>> GetAttachmentsAsync(Guid id, CancellationToken token) => throw new NotSupportedException();
         public Task DownloadAttachmentAsync(Guid id, string partId, Stream output, CancellationToken token) => throw new NotSupportedException();

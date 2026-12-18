@@ -14,7 +14,8 @@ internal static class MailSearch
         internal readonly List<DateFilter> Dates = [];
         internal bool Valid = true;
         internal bool IsEmpty => Terms.Count == 0 && Dates.Count == 0 && Valid;
-        internal bool HasExact => Terms.Any(term => term.Exact);
+        internal bool HasEmptyPhrase;
+        internal bool HasExact => HasEmptyPhrase || Terms.Any(term => term.Exact);
 
         internal bool MatchesHeaders(MailSummary mail)
         {
@@ -51,7 +52,9 @@ internal static class MailSearch
         }
     }
 
-    internal static Query Parse(string input)
+    internal static Query Parse(string input) => Parse(input, null);
+
+    private static Query Parse(string input, List<(int Start, int End, string Field)>? spans)
     {
         var query = new Query();
         for (int position = 0; position < input.Length;)
@@ -69,6 +72,7 @@ internal static class MailSearch
                     position = colon + 1;
                 }
             }
+            int startOfValue = position;
             bool quoted = position < input.Length && input[position] == '"';
             var value = new StringBuilder();
             if (quoted)
@@ -88,9 +92,12 @@ internal static class MailSearch
             else
                 while (position < input.Length && !char.IsWhiteSpace(input[position])) value.Append(input[position++]);
             string text = value.ToString();
+            if (field is not ("after" or "before" or "date"))
+                spans?.Add((startOfValue, position, field));
             if (string.IsNullOrWhiteSpace(text))
             {
                 if (field != "") query.Valid = false;
+                else if (quoted && query.Valid) query.HasEmptyPhrase = true;
                 continue;
             }
             if (field is "after" or "before" or "date")
@@ -131,29 +138,77 @@ internal static class MailSearch
 
     internal static string Quote(string value) => "\"" + value.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"";
 
-    internal static string ToggleExact(string input)
+    internal static string ToggleExact(string input) => ToggleExact(input, 0, 0).Text;
+
+    internal static (string Text, int Start, int Length) ToggleExact(string input, int start, int length)
     {
-        var query = Parse(input);
-        if (!query.Valid) return input;
-        if (query.Dates.Count == 0 && query.Terms.All(term => term.Field == ""))
-            return query.HasExact ? string.Join(" ", query.Terms.Select(term => term.Value)) : Quote(input.Trim());
-        bool remove = query.HasExact;
-        var parts = new List<string>();
-        foreach (var term in query.Terms)
+        var spans = new List<(int Start, int End, string Field)>();
+        var query = Parse(input, spans);
+        if (!query.Valid) return (input, start, length);
+        if (!query.HasExact && query.Dates.Count == 0 && query.Terms.All(term => term.Field == ""))
         {
-            string prefix = term.Field == "" ? "" : term.Field + ":";
-            if (remove)
-                parts.AddRange(term.Value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Select(word => prefix + word));
-            else parts.Add(prefix + Quote(term.Value));
+            // Plain text becomes one phrase, including spaces between words.
+            string phrase = input.Trim();
+            int leading = input.Length - input.TrimStart().Length;
+            int Map(int index)
+            {
+                var prefix = phrase.AsSpan(0, Math.Clamp(index - leading, 0, phrase.Length));
+                return 1 + prefix.Length + prefix.Count('\\') + prefix.Count('"');
+            }
+            int mapped = Map(start);
+            return (Quote(phrase), mapped, Map(start + length) - mapped);
         }
-        foreach (var date in query.Dates)
+
+        // Edit field values in place so date filters and untouched text keep their positions.
+        var output = new StringBuilder();
+        var positions = new int[input.Length + 1];
+        int cursor = 0;
+        void CopyTo(int end)
         {
-            if (date.Start is { } start && date.End is { } end)
-                parts.Add($"date:{start:yyyy-MM-dd}..{end:yyyy-MM-dd}");
-            else if (date.Start is { } since) parts.Add($"after:{since:yyyy-MM-dd}");
-            else if (date.End is { } before) parts.Add($"before:{before:yyyy-MM-dd}");
+            while (cursor < end)
+            {
+                output.Append(input[cursor]);
+                positions[++cursor] = output.Length;
+            }
         }
-        return string.Join(" ", parts);
+        foreach (var (first, end, field) in spans)
+        {
+            if (query.HasExact && input[first] != '"') continue;
+            CopyTo(first);
+            if (query.HasExact)
+            {
+                positions[++cursor] = output.Length;
+                while (cursor < end - 1 && char.IsWhiteSpace(input[cursor]))
+                    positions[++cursor] = output.Length;
+                int valueStart = cursor;
+                while (cursor < end - 1)
+                {
+                    if (field != "" && cursor > valueStart && char.IsWhiteSpace(input[cursor - 1]) &&
+                        !char.IsWhiteSpace(input[cursor]))
+                    {
+                        output.Append(field).Append(':');
+                        positions[cursor] = output.Length;
+                    }
+                    if (input[cursor] == '\\' && input[cursor + 1] is '"' or '\\')
+                        positions[++cursor] = output.Length;
+                    CopyTo(cursor + 1);
+                }
+                positions[++cursor] = output.Length;
+            }
+            else
+            {
+                output.Append('"');
+                positions[cursor] = output.Length;
+                while (cursor < end)
+                {
+                    if (input[cursor] is '"' or '\\') output.Append('\\');
+                    CopyTo(cursor + 1);
+                }
+                output.Append('"');
+            }
+        }
+        CopyTo(input.Length);
+        return (output.ToString(), positions[start], positions[start + length] - positions[start]);
     }
 
     private static bool Contains(string value, string term) => value.Contains(term, StringComparison.OrdinalIgnoreCase);
