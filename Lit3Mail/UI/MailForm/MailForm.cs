@@ -1793,7 +1793,9 @@ public partial class MailForm : Form, IMessageFilter
             mailbox is not null && pendingMoves.ContainsKey((entry, mailbox));
 
         bool IsVisibleDuringMove(MailSummary mail) =>
-            mailbox is null || !pendingMoves.TryGetValue((entry, mailbox), out var ids) || !ids.Contains(mail.Id);
+            mailbox is null || ((!pendingMoves.TryGetValue((entry, mailbox), out var ids) || !ids.Contains(mail.Id)) &&
+                (folder != "Drafts" || !sendingSessions.Any(session => session.HideSendingDraft &&
+                    session.EditingServerDraft is { } draft && ReferenceEquals(draft.Mailbox, mailbox) && draft.Id == mail.Id)));
 
         void ShowFolderLoadError(string message)
         {

@@ -97,6 +97,7 @@ public partial class MailForm
         public readonly SemaphoreSlim LocalDraftGate = new(1, 1);
         public ResponseOrigin? Response;
         public EditingDraft? EditingServerDraft;
+        public bool HideSendingDraft;
         public Guid? EditingLocalDraft;
         public (Guid SenderId, Guid DraftId, string ConnectionKey)? LocalDraftServerLink;
         public string? SubmissionId;
@@ -579,7 +580,7 @@ public partial class MailForm
         (composeTo.Text, composeCc.Text) = includeOtherRecipients
             ? ReplyRecipients.ReplyAll(mail, accounts.Select(account => account.Email))
             : (isReply ? ReplyRecipients.ReplyTarget(mail) : "", "");
-        composeBcc.Clear();
+        composeBcc.Text = isReply && folder.Folder == "Sent" ? mail.BccAddresses : "";
         string prefix = isReply ? "Re: " : "Fwd: ";
         composeSubject.Text = mail.Subject.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)
             ? mail.Subject : prefix + mail.Subject;
@@ -891,6 +892,21 @@ public partial class MailForm
         var preparedContent = GetComposeMessageContentAsync();
         BeginComposeOperation(SendingMailStatus);
         sendingSessions.Add(session);
+        session.HideSendingDraft = sourceDraft is not null;
+        string? draftQuery = null;
+        if (sourceDraft is not null && SelectedFolder == new FolderEntry(sourceDraft.Account, "Drafts") &&
+            ReferenceEquals(sourceDraft.Account.Mailbox, sourceDraft.Mailbox))
+        {
+            var row = messages.Rows.Cast<DataGridViewRow>()
+                .FirstOrDefault(row => row.Tag is MailSummary mail && mail.Id == sourceDraft.Id);
+            if (row is not null)
+            {
+                draftQuery = search.Text;
+                sourceDraft = sourceDraft with { Summary = (MailSummary)row.Tag! };
+                RemoveVisibleRows([row]);
+                _ = ShowPreview();
+            }
+        }
         composeSession = new ComposeSession();
         FinishCompose();
         await Task.Yield();
@@ -944,8 +960,9 @@ public partial class MailForm
                 return;
             ShowComposeOperationStatus(sent.Warning ?? "Mail sent.", persistent: sent.Warning is not null);
             showRemainingSends = sent.Warning is null;
-            // Start optimistic cleanup as soon as delivery succeeds, before cache work.
+            // Only move the server copy to Trash after confirmed delivery.
             var draftCleanup = sourceDraft is not null ? RemoveDraftAfterSend(sourceDraft, snapshot) : Task.FromResult(true);
+            session.HideSendingDraft = false;
             await RemoveLocalDraftAfterServerSuccessAsync(session);
             if (IsDisposed)
                 return;
@@ -1003,6 +1020,24 @@ public partial class MailForm
         {
             if (IsDisposed)
                 return;
+            if (sourceDraft is not null)
+            {
+                session.HideSendingDraft = false;
+                if (!backgroundShutdown && SelectedFolder == new FolderEntry(sourceDraft.Account, "Drafts") &&
+                    ReferenceEquals(sourceDraft.Account.Mailbox, sourceDraft.Mailbox))
+                {
+                    if (sourceDraft.Summary is { } summary && search.Text == draftQuery)
+                    {
+                        if (!messages.Rows.Cast<DataGridViewRow>().Any(row => row.Tag is MailSummary mail && mail.Id == summary.Id))
+                        {
+                            AddMessageRow(summary);
+                            SortPublishedRows();
+                        }
+                    }
+                    else
+                        _ = ShowFolder(SelectedMessage, backgroundRefresh: true);
+                }
+            }
             string failure = $"{reason} Check Sent before retrying.";
             bool editorBusy = composeWindow is { Visible: true } || composeSession.OperationPending || settingsPage.Visible;
             bool preserved = await SaveDraftLocallyAsync(snapshot, session);

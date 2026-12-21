@@ -545,34 +545,34 @@ public partial class MailForm
             if (exportCancellation is null && ReferenceEquals(messageFolderChange, completion.Task))
                 ShowBatchStatus(message, inProgress: inProgress);
         }
+    }
 
-        void RemoveVisibleRows(DataGridViewRow[] rows)
+    private void RemoveVisibleRows(DataGridViewRow[] rows)
+    {
+        if (rows.Length == 0)
+            return;
+        var selected = selectionMade ? messages.SelectedRows.Cast<DataGridViewRow>().ToArray() : [];
+        int topIndex = messages.FirstDisplayedScrollingRowIndex;
+        var top = topIndex >= 0 ? messages.Rows[topIndex] : null;
+        var current = messages.CurrentCell;
+        rebuildingRows = true;
+        try
         {
-            if (rows.Length == 0)
-                return;
-            var selected = selectionMade ? messages.SelectedRows.Cast<DataGridViewRow>().ToArray() : [];
-            int topIndex = messages.FirstDisplayedScrollingRowIndex;
-            var top = topIndex >= 0 ? messages.Rows[topIndex] : null;
-            var current = messages.CurrentCell;
-            rebuildingRows = true;
-            try
-            {
-                foreach (var row in rows.Reverse())
-                    messages.Rows.Remove(row);
-                messages.CurrentCell = current?.OwningRow?.DataGridView == messages ? current : null;
-                messages.ClearSelection();
-                foreach (var row in selected.Where(row => row.DataGridView == messages))
-                    row.Selected = true;
-                selectionMade = messages.SelectedRows.Count > 0;
-                selectedMessageId = SelectedMessage?.Id;
-                if (messages.Rows.Count > 0 && topIndex >= 0)
-                    TryScrollMessagesTo(top?.DataGridView == messages
-                        ? top.Index : Math.Min(topIndex, messages.Rows.Count - 1));
-            }
-            finally
-            {
-                rebuildingRows = false;
-            }
+            foreach (var row in rows.Reverse())
+                messages.Rows.Remove(row);
+            messages.CurrentCell = current?.OwningRow?.DataGridView == messages ? current : null;
+            messages.ClearSelection();
+            foreach (var row in selected.Where(row => row.DataGridView == messages))
+                row.Selected = true;
+            selectionMade = messages.SelectedRows.Count > 0;
+            selectedMessageId = SelectedMessage?.Id;
+            if (messages.Rows.Count > 0 && topIndex >= 0)
+                TryScrollMessagesTo(top?.DataGridView == messages
+                    ? top.Index : Math.Min(topIndex, messages.Rows.Count - 1));
+        }
+        finally
+        {
+            rebuildingRows = false;
         }
     }
 }

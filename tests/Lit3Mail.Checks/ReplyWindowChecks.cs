@@ -35,6 +35,8 @@ internal static partial class Program
                 var editors = ((IEnumerable<MailForm>)Field(form, "replyEditors")).ToArray();
                 Check(editors.Length == 2 && editors.All(editor => ((Form)Field(editor, "composeWindow")).Visible),
                     "Two replies open in separate visible windows");
+                Check(editors.All(editor => ((Control)Field(editor, "composeBcc")).Text == ""),
+                    "Inbox replies do not copy BCC recipients");
                 string firstQuote = ((MailBodyEditor)Field(editors[0], "composeBody")).Text;
                 Check(firstQuote.Contains("From: Original Sender <first@example.test>") &&
                     firstQuote.Contains("To: Original Recipient <me@example.test>") &&
@@ -119,6 +121,19 @@ internal static partial class Program
                                 .Max(control => control.Bottom + control.Margin.Bottom) <= 2,
                             $"Compose content has no trailing space at height {height}, quote visible: {quoteVisible}");
                     }
+                }
+                var sent = Activator.CreateInstance(folderType, Instance, null, [account, "Sent"], null)!;
+                var original = new MailSummary(Guid.NewGuid(), "Sent", true, false, false, "Private copies", "", DateTime.Now,
+                    "me@example.test", "reader@example.test", "", "", BccAddresses: "hidden@example.test; second@example.test");
+                foreach (var (reply, all) in new[] { (true, false), (true, true), (false, false) })
+                {
+                    await (Task)open.Invoke(form, [reply, all, sent, original, new MailContent("Original"), false])!;
+                    var editor = ((IEnumerable<MailForm>)Field(form, "replyEditors")).Last();
+                    var bcc = (Control)Field(editor, "composeBcc");
+                    Check(reply ? bcc.Text == original.BccAddresses && bcc.Visible && ((Control)Field(editor, "composeReplyTo")).Visible
+                        : bcc.Text == "", "Sent replies visibly restore BCC recipients and forwards omit them");
+                    Check(!((MailBodyEditor)Field(editor, "composeBody")).Text.Contains("hidden@example.test"),
+                        "Sent BCC stays out of quoted headers");
                 }
             }
             catch (Exception error) { failure = error; }

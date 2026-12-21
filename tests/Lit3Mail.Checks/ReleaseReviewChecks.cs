@@ -95,8 +95,7 @@ internal static partial class Program
             try
             {
                 using var store = new LocalDatabase(Path.Combine(folder, "retry.db"));
-                using var owner = new MailForm(store);
-                using var form = (MailForm)typeof(MailForm).GetMethod("CreateReplyEditor", Instance)!.Invoke(owner, null)!;
+                using var form = new MailForm(store);
                 _ = form.Handle;
                 OutgoingMail? attempted = null;
                 var mailbox = new SlowCountsMailbox { SendHandler = (mail, _) =>
@@ -110,12 +109,19 @@ internal static partial class Program
                 accounts.Clear(); accounts.Add(account);
                 var entryType = typeof(MailForm).GetNestedType("FolderEntry", System.Reflection.BindingFlags.NonPublic)!;
                 typeof(MailForm).GetField("selectedFolder", Instance)!.SetValue(form,
-                    Activator.CreateInstance(entryType, Instance, null, [account, "Inbox"], null));
-                typeof(MailForm).GetMethod("OpenNewCompose", Instance)!.Invoke(form, [account]);
+                    Activator.CreateInstance(entryType, Instance, null, [account, "Drafts"], null));
+                var summary = new MailSummary(Guid.NewGuid(), "Drafts", true, false, false, "Retry test", "", DateTime.Now,
+                    "test@example.test", "reader@example.test", "", "");
+                var grid = (DataGridView)typeof(MailForm).GetField("messages", Instance)!.GetValue(form)!;
+                grid.Rows.Add((DataGridViewRow)typeof(MailForm).GetMethod("CreateMessageRow", Instance)!.Invoke(form, [summary])!);
+                typeof(MailForm).GetMethod("SetComposeBody", Instance)!.Invoke(form, [account, null, null, false]);
                 var to = (TextBox)typeof(MailForm).GetField("composeTo", Instance)!.GetValue(form)!;
                 to.Text = "reader@example.test";
                 ((TextBox)typeof(MailForm).GetField("composeSubject", Instance)!.GetValue(form)!).Text = "Retry test";
                 var session = typeof(MailForm).GetField("composeSession", Instance)!.GetValue(form)!;
+                var draftType = typeof(MailForm).GetNestedType("EditingDraft", System.Reflection.BindingFlags.NonPublic)!;
+                session.GetType().GetField("EditingServerDraft", Instance)!.SetValue(session,
+                    Activator.CreateInstance(draftType, Instance, null, [account, mailbox, summary.Id, summary], null));
                 session.GetType().GetField("SubmissionId", Instance)!.SetValue(session, "earlier-attempt@example.test");
                 session.GetType().GetField("DeliveryUncertain", Instance)!.SetValue(session, true);
                 typeof(MailForm).GetMethod("OpenCompose", Instance)!.Invoke(form, [to, true]);
@@ -133,8 +139,11 @@ internal static partial class Program
                 };
                 confirm.Start();
                 var send = (Task)typeof(MailForm).GetMethod("SendComposeAsync", Instance)!.Invoke(form, null)!;
+                Check(grid.Rows.Count == 0 && attempted is null, "Draft disappears before submission starts");
                 await send.WaitAsync(TimeSpan.FromSeconds(10));
                 confirm.Stop();
+                Check(grid.Rows.Count == 1 && grid.Rows[0].Tag is MailSummary restored && restored.Id == summary.Id,
+                    "Failed submission restores the original draft");
                 Check(confirmations == 2 && attempted is { RetryUncertain: true, SubmissionId: "earlier-attempt@example.test" },
                     "An unchanged uncertain-send retry retains its identity and requires explicit duplicate-send confirmation");
                 var saved = store.ListLocalDrafts().Select(entry => store.LoadLocalDraft(entry.Id)!).Single();
