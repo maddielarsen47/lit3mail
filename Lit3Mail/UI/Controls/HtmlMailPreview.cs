@@ -548,12 +548,49 @@ internal sealed class HtmlMailPreview : WebView2
                         const link = event.target.closest?.('a[href], area[href]')?.href ?? null;
                         chrome.webview.postMessage('preview-menu:' + JSON.stringify([selection, source, link]));
                     }, true);
+                    // Keep the sender's exact sizing rules, including responsive styles, for the second click.
+                    const expandedImages = new WeakMap();
+                    const canExpand = image => image.naturalWidth > 0 && image.naturalHeight > 0 &&
+                        (image.naturalWidth > image.width || image.naturalHeight > image.height);
+                    let hoveredImage, hoverStyle;
+                    function restoreStyle(image, original) {
+                        if (original === null) image.removeAttribute('style');
+                        else image.setAttribute('style', original);
+                    }
+                    function restoreCursor() {
+                        if (!hoveredImage) return;
+                        restoreStyle(hoveredImage, hoverStyle);
+                        hoveredImage = null;
+                    }
+                    function showZoomCursor(image) {
+                        restoreCursor();
+                        if (!image || expandedImages.has(image) || !canExpand(image)) return;
+                        hoveredImage = image;
+                        hoverStyle = image.getAttribute('style');
+                        image.style.setProperty('cursor', 'zoom-in', 'important');
+                    }
+                    document.addEventListener('pointerover', event => showZoomCursor(event.target.closest?.('img')));
+                    document.addEventListener('pointerout', restoreCursor);
                     document.addEventListener('click', event => {
                         const image = event.target.closest?.('img');
                         globalThis.lit3mailSelectedImage = image?.naturalWidth ? image.currentSrc : null;
                         if (globalThis.lit3mailSelectedImage) {
                             getSelection()?.removeAllRanges();
                             event.preventDefault();
+                            restoreCursor();
+                            if (expandedImages.has(image)) {
+                                const original = expandedImages.get(image);
+                                expandedImages.delete(image);
+                                restoreStyle(image, original);
+                                if (image.matches(':hover')) showZoomCursor(image);
+                            } else if (canExpand(image)) {
+                                expandedImages.set(image, image.getAttribute('style'));
+                                for (const [name, value] of Object.entries({
+                                    width: image.naturalWidth + 'px', height: image.naturalHeight + 'px',
+                                    'max-width': 'none', 'max-height': 'none', 'box-sizing': 'content-box',
+                                    'flex-shrink': '0', cursor: 'zoom-out'
+                                })) image.style.setProperty(name, value, 'important');
+                            }
                         }
                     });
                     requestAnimationFrame(() => requestAnimationFrame(() => {

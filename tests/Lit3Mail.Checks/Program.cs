@@ -1963,6 +1963,27 @@ internal static partial class Program
                 var refresh = preview.DisplayAsync(second, showRemoteImages: false, preserveDisplay: true);
                 Check(preview.Visible, "refreshing a visible message does not hide the browser");
                 Check(await refresh, "preserved refresh also completes with remote content blocked");
+                using var picture = new Bitmap(900, 450);
+                using var png = new MemoryStream();
+                picture.Save(png, System.Drawing.Imaging.ImageFormat.Png);
+                var illustrated = new MailContent("Photos", Html:
+                    "Photos<img src='cid:photo' width='300' style='max-width:150px!important;height:auto'>" +
+                    "<img src='cid:photo' style='width:900px;max-width:none'>",
+                    InlineImages: [new("photo", "image/png", png.ToArray())]);
+                Check(await preview.DisplayAsync(illustrated, showRemoteImages: false, showInlineImages: true),
+                    "Inline photos render with remote content blocked");
+                Check(await preview.CoreWebView2.ExecuteScriptAsync("""
+                    (() => {
+                        const [small, full] = document.images;
+                        if (small.width !== 150 || small.height !== 75) return false;
+                        small.click();
+                        if (small.width !== 900 || small.height !== 450 || getComputedStyle(small).cursor !== 'zoom-out') return false;
+                        small.click();
+                        full.click();
+                        return small.width === 150 && small.height === 75 && full.width === 900 &&
+                            getComputedStyle(full).cursor !== 'zoom-out' && globalThis.lit3mailSelectedImage === full.currentSrc;
+                    })()
+                    """) == "true", "Click toggles reduced images to natural size and back while preserving image selection");
                 preview.ClearDisplay();
                 Check(!preview.Visible, "clearing a message hides the browser and loading cover");
             }
