@@ -8,6 +8,15 @@ public partial class MailForm
     private readonly List<string> openedAttachmentFiles = [];
     private CancellationTokenSource? previewAttachmentLoad;
     private bool choosingComposeFiles;
+    private bool loadingComposeFiles;
+
+    private void SetLoadingComposeFiles(bool loading)
+    {
+        loadingComposeFiles = loading;
+        sendMail.Enabled = !loading && ComposeSender?.Mailbox is not null;
+        saveDraft.Enabled = !loading && (database is not null || sendMail.Enabled);
+        backFromCompose.Enabled = attachFiles.Enabled = removeAttachment.Enabled = !loading;
+    }
 
     private readonly Button attachFiles = new()
     {
@@ -41,6 +50,7 @@ public partial class MailForm
     };
     private Label previewAttachmentLabel = null!;
     private readonly Label previewAttachmentStatus = new() { AutoSize = true, Visible = false };
+    private readonly Button retryPreviewAttachments = new() { Text = "Retry attachments", AutoSize = true, Visible = false };
     private readonly FlowLayoutPanel previewAttachmentPanel = new()
     {
         AutoSize = true, Dock = DockStyle.Top, Padding = new Padding(0, 0, 0, 4), Visible = false
@@ -78,6 +88,13 @@ public partial class MailForm
         previewAttachmentPanel.Controls.Add(saveAttachment);
         previewAttachmentPanel.Controls.Add(saveAllAttachments);
         previewAttachmentPanel.Controls.Add(previewAttachmentStatus);
+        previewAttachmentPanel.Controls.Add(retryPreviewAttachments);
+        retryPreviewAttachments.Click += async (_, _) =>
+        {
+            if (SelectedFolder?.Account.Mailbox is not { } mailbox || PreviewMessage is not { } mail) return;
+            ShowPreviewAttachmentsLoading();
+            await LoadPreviewAttachmentsAsync(mailbox, mail.Id, previewRequest);
+        };
 
         openComposeAttachment.Click += async (_, _) => await OpenComposeAttachmentAsync();
         attachFiles.Click += async (_, _) => await ChooseComposeFilesAsync();
@@ -181,7 +198,7 @@ public partial class MailForm
                 EnableComposeFileDrop(child);
         };
 
-        bool CanDrop(DragEventArgs args) => composePage.Enabled && !composeSession.OperationPending &&
+        bool CanDrop(DragEventArgs args) => composePage.Enabled && !loadingComposeFiles && !composeSession.OperationPending &&
             (args.AllowedEffect & DragDropEffects.Copy) != 0 &&
             args.Data?.GetDataPresent(DataFormats.FileDrop) == true;
         void UpdateDrop(object? sender, DragEventArgs args) =>
@@ -210,9 +227,9 @@ public partial class MailForm
 
     private async Task AddComposeFilesAsync(IEnumerable<string> paths)
     {
-        if (!composePage.Enabled || composeSession.OperationPending)
+        if (!composePage.Enabled || loadingComposeFiles || composeSession.OperationPending)
             return;
-        composePage.Enabled = false;
+        SetLoadingComposeFiles(true);
         var failed = new List<string>();
         var oversized = new List<string>();
         int totalBytes = composeFiles.Sum(file => file.Bytes.Length);
@@ -263,14 +280,14 @@ public partial class MailForm
         finally
         {
             if (!IsDisposed)
-                composePage.Enabled = true;
+                SetLoadingComposeFiles(false);
         }
     }
 
     private async Task IncludeOriginalAttachmentsAsync(IMailbox mailbox, Guid messageId,
-        IReadOnlyList<MailAttachmentInfo>? knownAttachments)
+        IReadOnlyList<MailAttachmentInfo>? knownAttachments, bool isReply)
     {
-        composePage.Enabled = false;
+        SetLoadingComposeFiles(true);
         composeStatus.Text = "Loading original attachments...";
         var token = mailboxLifetime.Token;
         var failed = new List<string>();
@@ -279,14 +296,29 @@ public partial class MailForm
         try
         {
             var attachments = knownAttachments ?? await mailbox.GetAttachmentsAsync(messageId, token);
+            attachments = await TnefAttachments.ResolveAsync(mailbox, messageId, attachments, token);
+            token.ThrowIfCancellationRequested();
+            if (IsDisposed)
+                return;
+            string warning = attachments.Any(file => file.IsTnef)
+                ? "Could not unpack winmail.dat. It was skipped. You can save it from the original message." : "";
+            composeStatus.Text = warning;
+            if (!attachments.Any(file => !file.IsTnef) ||
+                (isReply && ThemedPopup.Show(ComposeDialogOwner, "Include attachments from the original email?", Text,
+                    MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes))
+                return;
+
+            composeStatus.Text = "Loading original attachments...";
             foreach (var attachment in attachments)
             {
+                if (attachment.IsTnef)
+                    continue;
                 string name = SafeAttachmentName(attachment.FileName);
                 try
                 {
                     using var output = new ComposeAttachmentLimits.DecodeBuffer(
                         ComposeAttachmentLimits.RemainingFileBytes(totalBytes));
-                    await mailbox.DownloadAttachmentAsync(messageId, attachment.PartId, output, token);
+                    await attachment.CopyToAsync(mailbox, messageId, output, token);
                     token.ThrowIfCancellationRequested();
                     byte[] bytes = output.ToArray();
                     composeFiles.Add(new(name, attachment.MediaType, bytes));
@@ -307,7 +339,7 @@ public partial class MailForm
                 string downloadError = failed.Count == 0 ? "" : $"Could not attach {string.Join(", ", failed)}.";
                 string sizeError = oversized.Count == 0 ? "" :
                     $"{ComposeAttachmentLimits.Error} Skipped {string.Join(", ", oversized)}.";
-                composeStatus.Text = $"{downloadError} {sizeError}".Trim();
+                composeStatus.Text = $"{warning} {downloadError} {sizeError}".Trim();
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -321,7 +353,7 @@ public partial class MailForm
             if (!IsDisposed)
             {
                 RefreshComposeAttachments(composeFiles.Count - 1);
-                composePage.Enabled = true;
+                SetLoadingComposeFiles(false);
             }
         }
     }
@@ -346,6 +378,7 @@ public partial class MailForm
     private void ResetPreviewAttachments()
     {
         previewAttachmentLoad?.Cancel();
+        retryPreviewAttachments.Hide();
         previewAttachmentPanel.Hide();
         previewAttachmentPicker.Items.Clear();
         previewAttachmentStatus.Hide();
@@ -354,6 +387,8 @@ public partial class MailForm
 
     private void ShowPreviewAttachmentsLoading()
     {
+        previewAttachmentStatus.Hide();
+        retryPreviewAttachments.Hide();
         previewAttachmentLabel.Hide();
         previewAttachmentPicker.Hide();
         openAttachment.Hide();
@@ -363,17 +398,28 @@ public partial class MailForm
         previewAttachmentPanel.Show();
     }
 
-    private async Task LoadPreviewAttachmentsAsync(IMailbox mailbox, Guid messageId, int request)
+    private async Task LoadPreviewAttachmentsAsync(IMailbox mailbox, Guid messageId, int request, IReadOnlyList<MailAttachmentInfo>? known = null)
     {
         using var load = CancellationTokenSource.CreateLinkedTokenSource(mailboxLifetime.Token);
         previewAttachmentLoad = load;
         try
         {
-            var files = await mailbox.GetAttachmentsAsync(messageId, load.Token);
+            var files = known ?? await mailbox.GetAttachmentsAsync(messageId, load.Token);
+            var resolved = await TnefAttachments.ResolveAsync(mailbox, messageId, files, load.Token);
             if (load.IsCancellationRequested || IsDisposed || request != previewRequest)
                 return;
 
-            DisplayPreviewAttachments(files);
+            // Reuse the decoded files for replies without changing the cached server metadata.
+            if (previewContent is not null)
+                previewContent = previewContent with { AttachmentList = resolved };
+            DisplayPreviewAttachments(resolved);
+            if (known is null && !previewSignature.HasStatus && previewContent is { } body &&
+                PreviewMessage is { } current && current.Id == messageId && mailbox is ServerMailbox server &&
+                server.HasKnownSignature(messageId))
+                CheckPreviewSignature(current, body, server);
+            if ((known is null || files.Any(file => file.IsTnef)) && SelectedFolder is { } entry)
+                UpdatePaperclip(entry.Account, messageId, resolved.Count > 0,
+                    resolved.Any(file => file.ExtractedBytes is not null) ? PreviewMessage?.Folder : null);
         }
         catch (OperationCanceledException) when (load.IsCancellationRequested) { }
         catch (Exception error)
@@ -386,6 +432,7 @@ public partial class MailForm
                 saveAllAttachments.Hide();
                 previewAttachmentsLoading.Hide();
                 previewAttachmentStatus.Text = MailOperationError(error, "Could not load attachments.");
+                retryPreviewAttachments.Show();
                 previewAttachmentStatus.Show();
                 previewAttachmentPanel.Show();
             }
@@ -397,23 +444,47 @@ public partial class MailForm
         }
     }
 
-    private void DisplayPreviewAttachments(IReadOnlyList<MailAttachmentInfo> files)
+    private void ShowOfflineAttachments()
     {
         previewAttachmentsLoading.Hide();
+        previewAttachmentLabel.Hide();
+        previewAttachmentPicker.Hide();
+        openAttachment.Hide();
+        saveAttachment.Hide();
+        saveAllAttachments.Hide();
+        previewAttachmentStatus.Text = "Reconnect and reopen this message to download attachments.";
+        previewAttachmentStatus.Show();
+        previewAttachmentPanel.Show();
+    }
+
+    private void DisplayPreviewAttachments(IReadOnlyList<MailAttachmentInfo> files, bool canDownload = true)
+    {
+        retryPreviewAttachments.Hide();
+        if (!canDownload && files.Any(file => file.IsTnef))
+        {
+            files = files.Where(file => !file.IsTnef).ToArray();
+            if (files.Count == 0 && PreviewMessage is { } current && ShowPaperclip(current))
+            {
+                ShowOfflineAttachments();
+                return;
+            }
+        }
+        if (PreviewMessage is { } mail)
+            previewDetails.Text = MessagePreviewDetails(mail, files.Count > 0);
+        previewAttachmentsLoading.Hide();
+        previewAttachmentPicker.Items.Clear();
         if (files.Count == 0)
         {
             previewAttachmentPanel.Hide();
             return;
         }
         previewAttachmentLabel.Show();
-        previewAttachmentPicker.Items.Clear();
         previewAttachmentPicker.Items.AddRange(files.Cast<object>().ToArray());
         previewAttachmentPicker.SelectedIndex = 0;
         previewAttachmentPicker.Show();
-        openAttachment.Show();
-        saveAttachment.Show();
-        saveAllAttachments.Show();
-        previewAttachmentStatus.Hide();
+        openAttachment.Visible = saveAttachment.Visible = saveAllAttachments.Visible = canDownload;
+        previewAttachmentStatus.Text = "Only file names are cached. Reconnect and reopen the message to download attachments.";
+        previewAttachmentStatus.Visible = !canDownload;
         previewAttachmentPanel.Show();
     }
 
@@ -444,7 +515,7 @@ public partial class MailForm
         {
             if (open)
                 Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            await DownloadAttachmentToFileAsync(mailbox, message.Id, attachment.PartId, path, open, mailboxLifetime.Token);
+            await DownloadAttachmentToFileAsync(mailbox, message.Id, attachment, path, open, mailboxLifetime.Token);
             if (open && !IsDisposed)
             {
                 await OpenAttachmentFileAsync(path);
@@ -499,7 +570,7 @@ public partial class MailForm
         }
     }
 
-    private static async Task<List<string>> SaveAttachmentsToFolderAsync(IMailbox mailbox, Guid messageId,
+    private static async Task<List<string>> SaveAttachmentsToFolderAsync(IMailbox? mailbox, Guid messageId,
         IEnumerable<MailAttachmentInfo> attachments, string directory, CancellationToken token)
     {
         var failed = new List<string>();
@@ -513,7 +584,7 @@ public partial class MailForm
                 for (int suffix = 2; File.Exists(target) || Directory.Exists(target); suffix++)
                     target = Path.Combine(directory,
                         $"{Path.GetFileNameWithoutExtension(name)} ({suffix}){Path.GetExtension(name)}");
-                await DownloadAttachmentToFileAsync(mailbox, messageId, attachment.PartId, target,
+                await DownloadAttachmentToFileAsync(mailbox, messageId, attachment, target,
                     requireInternetZone: false, token, overwrite: false);
             }
             catch (Exception error) when (error is not OperationCanceledException)
@@ -536,7 +607,7 @@ public partial class MailForm
         return name.Length == 0 ? "attachment" : name;
     }
 
-    internal static async Task DownloadAttachmentToFileAsync(IMailbox mailbox, Guid id, string partId, string target,
+    internal static async Task DownloadAttachmentToFileAsync(IMailbox? mailbox, Guid id, MailAttachmentInfo attachment, string target,
         bool requireInternetZone, CancellationToken token, bool overwrite = true)
     {
         string partial = Path.Combine(Path.GetDirectoryName(target)!, $".{Guid.NewGuid():N}.part");
@@ -544,7 +615,7 @@ public partial class MailForm
         {
             await using (var output = new FileStream(partial, FileMode.CreateNew, FileAccess.Write,
                 FileShare.None, 81920, FileOptions.Asynchronous))
-                await mailbox.DownloadAttachmentAsync(id, partId, output, token);
+                await attachment.CopyToAsync(mailbox, id, output, token);
 
             try
             {
@@ -584,7 +655,8 @@ public partial class MailForm
         }
         composeAttachmentPanel.ForeColor = previewAttachmentPanel.ForeColor = ink;
         previewAttachmentPanel.BackColor = surface;
-        foreach (var button in new[] { attachFiles, openComposeAttachment, removeAttachment, openAttachment, saveAttachment, saveAllAttachments })
+        foreach (var button in composeAttachmentPanel.Controls.OfType<Button>()
+            .Concat(previewAttachmentPanel.Controls.OfType<Button>()))
             StyleButton(button, chrome, ink, border, selected);
     }
 }

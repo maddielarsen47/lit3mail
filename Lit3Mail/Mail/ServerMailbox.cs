@@ -35,10 +35,11 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
     private readonly BoundedCache<Guid, (string Folder, uint Validity, UniqueId Uid)> messages = new(20_000);
     private readonly SemaphoreSlim flagUpdateGate = new(1, 1);
     private readonly Dictionary<Guid, PreviewStructure> previewStructures = new();
+    internal readonly BoundedCache<(Guid Message, string Part), (int Size, List<MailAttachmentInfo> Files)> UnpackedParts = new(16);
     private readonly Queue<Guid> previewStructureOrder = new();
 
     private sealed record PreviewStructure(BodyPartText? Text, BodyPartText? Html,
-        BodyPartBasic[] InlineParts, IReadOnlyList<MailAttachmentInfo> Attachments);
+        BodyPartBasic[] InlineParts, IReadOnlyList<MailAttachmentInfo> Attachments, bool Batchable, bool Signed);
 
     private async Task ConnectAsync(MailService client, MailEndpoint endpoint, CancellationToken token, int timeoutMilliseconds = 30000, Action<string>? progress = null)
     {
@@ -383,7 +384,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
             return [];
 
         const MessageSummaryItems items = MessageSummaryItems.UniqueId | MessageSummaryItems.Envelope |
-            MessageSummaryItems.Flags | MessageSummaryItems.InternalDate | MessageSummaryItems.BodyStructure;
+            MessageSummaryItems.Flags | MessageSummaryItems.InternalDate | MessageSummaryItems.BodyStructure | MessageSummaryItems.Size;
         var request = new FetchRequest(items, MessageProtocolDetails.HeaderNames);
         const int FirstBatchSize = 50;
         var criteria = parsed.ServerCriteria();
@@ -558,8 +559,19 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
                 InternetAddressList.TryParse(replyToHeader, out var replyTo) ? Addresses(replyTo) : "";
             var correspondent = (folder is "Sent" or "Drafts" ? envelope.To : envelope.From).Mailboxes.FirstOrDefault();
             bool standaloneImages = item.BodyParts.Any(IsStandaloneImage);
+            bool hasAttachments = standaloneImages;
+            bool tnefOnly = false;
+            if (!standaloneImages)
+            {
+                foreach (var part in FileAttachments(item))
+                {
+                    hasAttachments = true;
+                    tnefOnly = MailAttachmentInfo.IsTnefPart(part.FileName, part.ContentType.MimeType);
+                    if (!tnefOnly) break;
+                }
+            }
             return new MailSummary(id, folder, item.Flags?.HasFlag(MessageFlags.Seen) == true,
-                item.Flags?.HasFlag(MessageFlags.Flagged) == true, standaloneImages || item.Attachments.Any(),
+                item.Flags?.HasFlag(MessageFlags.Flagged) == true, hasAttachments,
                 envelope.Subject ?? "(No subject)", correspondent?.Name ?? correspondent?.Address ?? "",
                 (envelope.Date ?? item.InternalDate)?.LocalDateTime ?? DateTime.MinValue,
                 Addresses(envelope.From), Addresses(envelope.To), Addresses(envelope.Cc),
@@ -570,15 +582,24 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
                 HasStandaloneImages: standaloneImages,
                 ReplyThread: CreateReplyHeaders(envelope.MessageId, item.Headers?[HeaderId.References], envelope.InReplyTo),
                 Contacts: MailContact.FromHeaders(envelope.From, envelope.To, envelope.Cc, envelope.Bcc, envelope.ReplyTo, item.Headers, item.InternalDate),
-                Protocols: MessageProtocolDetails.FromHeaders(item.Headers));
+                Protocols: MessageProtocolDetails.FromHeaders(item.Headers), TnefOnly: tnefOnly,
+                SmimeSigned: SmimeVerification.HasSignature(item));
         }).ToArray();
     }
 
     private PreviewStructure RememberPreviewStructure(Guid id, IMessageSummary summary)
     {
-        var structure = new PreviewStructure(summary.TextBody, summary.HtmlBody,
-            summary.BodyParts.Where(part => part.ContentId is not null || part.ContentLocation is not null ||
-                IsStandaloneImage(part)).ToArray(), DescribeAttachments(summary));
+        var inline = summary.BodyParts.Where(part => part.ContentId is not null || part.ContentLocation is not null ||
+            IsStandaloneImage(part)).ToArray();
+        var files = DescribeAttachments(summary);
+        // Only batch small messages whose complete MIME content is safe to fetch for a preview.
+        // Large messages and attachments still use the bounded section-by-section reader.
+        bool batchable = summary.Size is > 0 and <= 256 * 1024 && files.Count == 0 &&
+            (summary.TextBody is not null || summary.HtmlBody is not null) &&
+            summary.BodyParts.All(part => part is BodyPartText || part.ContentId is not null &&
+                part.ContentLocation is null && part.ContentType.MimeType.ToLowerInvariant() is "image/png" or "image/jpeg" or "image/gif" or "image/webp");
+        var structure = new PreviewStructure(summary.TextBody, summary.HtmlBody, inline, files, batchable,
+            SmimeVerification.HasSignature(summary));
         RememberPreviewStructure(id, structure);
         return structure;
     }
@@ -601,6 +622,9 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
         lock (previewStructures)
             return previewStructures.TryGetValue(id, out structure);
     }
+
+    internal bool HasKnownSignature(Guid id) =>
+        TryGetPreviewStructure(id, out var structure) && structure is { Signed: true };
 
     private Guid RegisterMessage(IMailFolder folder, UniqueId uid)
     {
@@ -662,6 +686,8 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
 
     public async Task<MailContent> LoadContentAsync(Guid id, CancellationToken token)
     {
+        if (activeBatch?.TryGetValue(id, out var shared) == true && await shared.Task.WaitAsync(token) is { } ready)
+            return ready;
         if (activeDownload is { } download && download.Id == id)
         {
             // Changing selection cancels only this wait. A stopped background job can be retried interactively.
@@ -720,21 +746,28 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
         }
         if (string.IsNullOrWhiteSpace(body) && string.IsNullOrWhiteSpace(html) && !previewTooLarge)
         {
-            var original = await ReadOriginalPreviewAsync(folder, uid, token);
+            var original = await ReadOriginalPreviewAsync(folder, uid, id, structure.Signed, token);
             return original with { AttachmentList = structure.Attachments };
         }
         return new(body, Html: html ?? "", InlineImages: inlineImages,
             AttachmentList: structure.Attachments, PreviewTooLarge: previewTooLarge);
     }
 
-    private static async Task<MailContent> ReadOriginalPreviewAsync(
-        IMailFolder folder, UniqueId uid, CancellationToken token)
+    private async Task<MailContent> ReadOriginalPreviewAsync(
+        IMailFolder folder, UniqueId uid, Guid id, bool signed, CancellationToken token)
     {
         // Some servers return an empty body section despite a valid original MIME message.
         // Bound this fallback download just like individual preview text parts.
         using var stream = await folder.GetStreamAsync(uid, 0, MaxPreviewTextBytes + 1, token);
         if (stream.Length > MaxPreviewTextBytes)
             return new("", PreviewTooLarge: true);
+        if (signed)
+        {
+            var bytes = new byte[checked((int)stream.Length)];
+            await stream.ReadExactlyAsync(bytes, token);
+            lastSignedOriginal = new(id, bytes);
+            stream.Position = 0;
+        }
         using var message = await MimeMessage.LoadAsync(stream, token);
         return await ReadMessageContentAsync(message, token);
     }
@@ -782,10 +815,34 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
         return summaries.FirstOrDefault() ?? throw new InvalidOperationException("The message is no longer available.");
     }
 
-    private static IReadOnlyList<MailAttachmentInfo> DescribeAttachments(IMessageSummary summary) =>
-        summary.Attachments.Concat(summary.BodyParts.Where(IsStandaloneImage)).DistinctBy(part => part.PartSpecifier)
+    // A detached signature belongs to the signed body. A .p7s sent as a regular file
+    // outside that position must remain available, including inside the signed content.
+    private static bool IsSignatureSlot(BodyPart? body, BodyPartBasic part) =>
+        body is BodyPartMultipart group &&
+        ((group.ContentType.IsMimeType("multipart", "signed") && group.BodyParts.Count == 2 &&
+          group.BodyParts[1] == part) || group.BodyParts.Any(child => IsSignatureSlot(child, part)));
+
+    private static bool IsSignatureSlot(MimeEntity? body, MimeEntity part) =>
+        body is Multipart group &&
+        ((group.ContentType.IsMimeType("multipart", "signed") && group.Count == 2 && group[1] == part) ||
+         group.Any(child => IsSignatureSlot(child, part)));
+
+    private static IEnumerable<BodyPartBasic> FileAttachments(IMessageSummary summary) =>
+        summary.Attachments.Where(part => !MailAttachmentInfo.IsSignaturePart(part.FileName, part.ContentType.MimeType) ||
+            !IsSignatureSlot(summary.Body, part));
+
+    internal static IEnumerable<MimeEntity> FileAttachments(MimeMessage message) =>
+        message.Attachments.Where(part => !MailAttachmentInfo.IsSignaturePart(
+            part.ContentDisposition?.FileName ?? part.ContentType.Name, part.ContentType.MimeType) ||
+            !IsSignatureSlot(message.Body, part));
+
+    internal static IReadOnlyList<MailAttachmentInfo> DescribeAttachments(IMessageSummary summary) =>
+        FileAttachments(summary).Concat(summary.BodyParts.Where(IsStandaloneImage)).DistinctBy(part => part.PartSpecifier)
         .Select(part => new MailAttachmentInfo(part.PartSpecifier,
-            part.FileName ?? (part is BodyPartMessage ? "message.eml" : "attachment"), part.ContentType.MimeType)).ToArray();
+            part.FileName ?? (part is BodyPartMessage ? "message.eml" : "attachment"), part.ContentType.MimeType)
+        {
+            StandaloneSignature = MailAttachmentInfo.IsSignaturePart(part.FileName, part.ContentType.MimeType)
+        }).ToArray();
 
     private static bool IsStandaloneImage(BodyPartBasic part) =>
         part.ContentDisposition?.Disposition.Equals(ContentDisposition.Inline, StringComparison.OrdinalIgnoreCase) == true &&
@@ -854,7 +911,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
         }
     }
 
-    private static Task WriteAttachmentDataAsync(MimeEntity entity, Stream output, CancellationToken token) =>
+    internal static Task WriteAttachmentDataAsync(MimeEntity entity, Stream output, CancellationToken token) =>
         entity switch
         {
             MimePart { Content: { } content } => content.DecodeToAsync(output, token),
@@ -866,6 +923,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
     internal volatile Guid[] NearbyMessages = [];
     private sealed record ActiveDownload(Guid Id, Task<MailContent> Content);
     private volatile ActiveDownload? activeDownload;
+    private volatile Dictionary<Guid, TaskCompletionSource<MailContent?>>? activeBatch;
 
     public async IAsyncEnumerable<(Guid Id, MailContent Content)> PrefetchContentsAsync(
         IReadOnlyList<Guid> ids, [EnumeratorCancellation] CancellationToken token)
@@ -889,6 +947,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
 
         var pending = known.ToDictionary(pair => pair.Value, pair => pair.Key);
         var backlog = new Queue<Guid>(ids);
+        bool allowBatch = folder is IImapFolder;
         while (backlog.TryPeek(out var next))
         {
             token.ThrowIfCancellationRequested();
@@ -908,7 +967,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
                     .Take(25).Select(candidate => pending[candidate]).ToArray();
                 if (batch.Length == 0)
                     continue;
-                var summaries = await folder.FetchAsync(batch, MessageSummaryItems.UniqueId | MessageSummaryItems.BodyStructure, token);
+                var summaries = await folder.FetchAsync(batch, MessageSummaryItems.UniqueId | MessageSummaryItems.BodyStructure | MessageSummaryItems.Size, token);
                 foreach (var item in summaries)
                     if (item.Body is not null && known.TryGetValue(item.UniqueId, out var messageId))
                         RememberPreviewStructure(messageId, item);
@@ -916,6 +975,50 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
                 {
                     pending.Remove(id); // Removed from the server since the folder was listed.
                     continue;
+                }
+            }
+            if (allowBatch && TryGetPreviewStructure(id, out var first) && first is { Batchable: true })
+            {
+                var group = nearby.Concat(backlog).Distinct().Where(pending.ContainsKey).Take(12)
+                    .Where(key => TryGetPreviewStructure(key, out var part) && part is { Batchable: true })
+                    .Take(6).ToDictionary(key => key, _ => new TaskCompletionSource<MailContent?>(TaskCreationOptions.RunContinuationsAsynchronously));
+                if (group.Count > 1 && group.ContainsKey(id))
+                {
+                    activeBatch = group;
+                    try
+                    {
+                        try
+                        {
+                            await ((IImapFolder)folder).GetStreamsAsync(group.Keys.Select(key => pending[key]).ToArray(),
+                                async (_, _, fetched, stream, ct) =>
+                                {
+                                    if (!known.TryGetValue(fetched, out var key) || !group.TryGetValue(key, out var slot) ||
+                                        stream.Length > 256 * 1024) return;
+                                    using var message = await MimeMessage.LoadAsync(stream, ct);
+                                    var content = await ReadMessageContentAsync(message, ct);
+                                    if (!string.IsNullOrWhiteSpace(content.Body) || !string.IsNullOrWhiteSpace(content.Html))
+                                        slot.TrySetResult(content with { AttachmentList = [] });
+                                }, token);
+                        }
+                        catch (Exception error) when (error is ImapCommandException or FormatException or NotSupportedException)
+                        {
+                            allowBatch = false;
+                        }
+                        foreach (var (key, slot) in group)
+                        {
+                            slot.TrySetResult(null);
+                            if (await slot.Task is not { } content) continue;
+                            pending.Remove(key);
+                            yield return (key, content);
+                        }
+                    }
+                    finally
+                    {
+                        activeBatch = null;
+                        foreach (var slot in group.Values) slot.TrySetResult(null);
+                    }
+                    if (!pending.ContainsKey(id)) continue;
+                    allowBatch = false;
                 }
             }
             pending.Remove(id);
@@ -1509,7 +1612,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
         var content = await ReadMessageContentAsync(message, token);
         var files = new List<MailFileAttachment>();
         int totalBytes = 0;
-        foreach (var part in message.Attachments)
+        foreach (var part in FileAttachments(message))
         {
             using var data = new ComposeAttachmentLimits.DecodeBuffer(ComposeAttachmentLimits.RemainingFileBytes(totalBytes));
             await WriteAttachmentDataAsync(part, data, token);

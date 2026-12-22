@@ -45,7 +45,13 @@ public partial class MailForm
             owner => ShowMessageProtocolsAsync(mail, entry?.Account, owner, owner.Content),
             owner => originalEml is not null || entry is not null && ReferenceEquals(entry.Account.Mailbox, mailbox)
                 ? ExportMessagesAsync(true, entry, mail, owner, originalEml) : Task.CompletedTask,
-            WithTooltipContacts(mail, entry?.Account).ContactToolTip, OpenMailto,
+            WithTooltipContacts(mail, entry?.Account).ContactToolTip, OpenMailto, originalEml, canLoad,
+            entry?.Account.ResolvedPaperclips.TryGetValue(mail.Id, out bool found) == true && found,
+            (hasFiles, unpacked) =>
+            {
+                if (entry is not null)
+                    UpdatePaperclip(entry.Account, mail.Id, hasFiles, unpacked ? mail.Folder : null);
+            },
             (owner, unsubscribe, receipt) =>
             {
                 var details = mail.Protocols ?? new MessageProtocolDetails(null, null, [], [], false, null, null, false);
@@ -241,7 +247,7 @@ public partial class MailForm
             bool draft, bool canMarkNotSpam, Func<string, PreviewWindow, Task> runAction, Action dismissMoveMenu,
             Func<string, Task> openAttachmentFile, Func<PreviewWindow, Task> showProtocols,
             Func<IWin32Window, Task> exportEmail, string contactToolTip, Action<string> openMailto,
-            Action<Form, Button, Button> configureProtocolActions)
+            byte[]? originalEml, bool canLoad, bool hasUnpackedFiles, Action<bool, bool> updatePaperclip, Action<Form, Button, Button> configureProtocolActions)
         {
             this.dismissMoveMenu = dismissMoveMenu;
             this.openMailto = openMailto;
@@ -269,7 +275,7 @@ public partial class MailForm
             subject.Font = subjectFont;
             var details = new PreviewHeaderTextBox
             {
-                Text = MessagePreviewDetails(mail), AccessibleName = "Message addresses and details",
+                Text = MessagePreviewDetails(mail, !serverMessage && mail.Attachments), AccessibleName = "Message addresses and details",
                 Dock = DockStyle.Top, Multiline = true, ReadOnly = true,
                 BorderStyle = BorderStyle.None, AutoSize = false, TabStop = false
             };
@@ -320,6 +326,7 @@ public partial class MailForm
             files.Controls.Add(saveAll);
             files.Controls.Add(attachmentStatus);
             files.Controls.Add(retryAttachments);
+            var signature = new SignatureIndicator();
             retryAttachments.Click += async (_, _) => await LoadAttachmentsAsync();
             actions.Padding = new Padding(0, 0, 0, LogicalToDeviceUnits(8));
             files.Padding = new Padding(0, 0, 0, LogicalToDeviceUnits(8));
@@ -344,6 +351,7 @@ public partial class MailForm
             Controls.Add(body);
             Controls.Add(files);
             Controls.Add(actions);
+            Controls.Add(signature);
             Controls.Add(details);
             Controls.Add(subject);
             var menu = new ContextMenuStrip();
@@ -370,6 +378,7 @@ public partial class MailForm
                 // Keep initial focus outside the browser. Hiding a focused plain-text
                 // body can otherwise tab backwards into the HTML's last (footer) link.
                 subject.Focus();
+                signature.BeginLoading(mail, mailbox as ServerMailbox);
                 try
                 {
                     content = await load(loadToken);
@@ -378,6 +387,7 @@ public partial class MailForm
                     await DisplayBody();
                     if (IsDisposed || loadToken.IsCancellationRequested)
                         return;
+                    CheckSignature();
                     foreach (Button action in actions.Controls.OfType<Button>().Where(button => button.Tag is string))
                         action.Enabled = CanUseAction(action);
                     await LoadAttachmentsAsync();
@@ -388,14 +398,13 @@ public partial class MailForm
                     if (!IsDisposed && content is null)
                         body.Text = MailOperationError(error, "Could not load the message.");
                 }
+                finally { signature.FinishLoading(mail.Id); }
             };
             images.Click += async (_, _) => { showImages = true; await DisplayBody(preserveDisplay: true); };
             save.Click += async (_, _) => await SaveAttachment(false);
             open.Click += async (_, _) => await SaveAttachment(true);
             saveAll.Click += async (_, _) =>
             {
-                if (mailbox is null)
-                    return;
                 using var picker = new FolderBrowserDialog { Description = "Choose a folder to save all attachments", UseDescriptionForTitle = true };
                 if (picker.ShowDialog(this) != DialogResult.OK)
                     return;
@@ -414,6 +423,17 @@ public partial class MailForm
             bool CanUseAction(Button button) => button == images || button == protocolDetails || serverMessage &&
                 (button.Tag is "Reply" or "Reply All" or "Forward" || mailbox is not null);
 
+            void CheckSignature()
+            {
+                if (content is null || signature.HasStatus) return;
+                _ = signature.CheckAsync(mail, content, canLoad ? mailbox as ServerMailbox : null, originalEml,
+                    loadToken, enclosed =>
+                    {
+                        content = enclosed with { AttachmentList = content?.AttachmentList };
+                        return DisplayBody();
+                    });
+            }
+
             async Task LoadAttachmentsAsync()
             {
                 if (IsDisposed || loadToken.IsCancellationRequested || content is null)
@@ -428,14 +448,37 @@ public partial class MailForm
                 try
                 {
                     var list = content.AttachmentList;
+                    if (!canLoad && originalEml is null && list?.All(file => file.AvailableLocally) != true)
+                    {
+                        list = list?.Where(file => !file.IsTnef).ToArray();
+                        if (list is null or { Count: 0 })
+                        {
+                            if (mail.TnefOnly && !hasUnpackedFiles)
+                                files.Hide();
+                            else
+                                attachmentStatus.Text = "Reconnect and reopen this message to download attachments.";
+                            return;
+                        }
+                    }
+                    bool fetched = list is null;
                     if (list is null)
                     {
-                        if (mailbox is null)
+                        if (!canLoad || mailbox is null)
                             throw new InvalidOperationException("Connect to the mail server to load attachments.");
                         list = await mailbox.GetAttachmentsAsync(mail.Id, loadToken);
                     }
+                    bool available = canLoad || list.All(file => file.AvailableLocally);
+                    bool unpacking = available && list.Any(file => file.IsTnef);
+                    if (unpacking)
+                        list = await TnefAttachments.ResolveAsync(mailbox, mail.Id, list, loadToken);
                     if (IsDisposed || loadToken.IsCancellationRequested)
                         return;
+                    content = content with { AttachmentList = list };
+                    if (fetched) CheckSignature();
+                    if (unpacking || fetched)
+                        updatePaperclip(list.Count > 0, unpacking && list.Any(file => file.ExtractedBytes is not null));
+                    details.Text = MessagePreviewDetails(mail, list.Count > 0);
+                    LayoutHeaders();
                     attachmentStatus.Hide();
                     attachments.Items.Clear();
                     if (list.Count == 0)
@@ -446,7 +489,13 @@ public partial class MailForm
                     attachments.Items.AddRange(list.Cast<object>().ToArray());
                     attachments.SelectedIndex = 0;
                     attachments.Visible = open.Visible = save.Visible = saveAll.Visible = true;
-                    open.Enabled = save.Enabled = saveAll.Enabled = mailbox is not null;
+                    open.Enabled = save.Enabled = saveAll.Enabled = available;
+                    if (!available)
+                    {
+                        attachmentStatus.Text = "Only file names are cached. Reconnect and reopen the message to download attachments.";
+                        attachmentStatus.MaximumSize = new Size(Math.Max(1, ClientSize.Width - Padding.Horizontal), 0);
+                        attachmentStatus.Show();
+                    }
                 }
                 catch (OperationCanceledException) when (loadToken.IsCancellationRequested) { }
                 catch (Exception error)
@@ -455,13 +504,13 @@ public partial class MailForm
                         return;
                     attachmentStatus.Text = MailOperationError(error, "Could not load attachments.");
                     attachmentStatus.MaximumSize = new Size(Math.Max(1, ClientSize.Width - Padding.Horizontal), 0);
-                    retryAttachments.Visible = mailbox is not null;
+                    retryAttachments.Visible = canLoad;
                 }
             }
 
             async Task SaveAttachment(bool launch)
             {
-                if (mailbox is null || attachments.SelectedItem is not MailAttachmentInfo attachment)
+                if (attachments.SelectedItem is not MailAttachmentInfo attachment || !canLoad && !attachment.AvailableLocally)
                     return;
                 string? path = null;
                 try
@@ -483,7 +532,7 @@ public partial class MailForm
                         path = picker.FileName;
                     }
                     open.Enabled = save.Enabled = saveAll.Enabled = false;
-                    await DownloadAttachmentToFileAsync(mailbox, mail.Id, attachment.PartId,
+                    await DownloadAttachmentToFileAsync(mailbox, mail.Id, attachment,
                         path, launch, loadToken);
                     if (launch && !IsDisposed)
                     {
@@ -557,7 +606,7 @@ public partial class MailForm
             body.ForeColor = owner.previewBody.ForeColor;
             if (body.ContextMenuStrip is { } menu)
                 menu.Renderer = owner.exportMenu.Renderer;
-            EntryBorderTheme.Apply(this, owner.reply.FlatAppearance.BorderColor);
+            EntryBorderTheme.Apply(this, owner.reply.FlatAppearance.BorderColor, owner.reply.BackColor, owner.reply.ForeColor);
             WindowChromeTheme.Apply(this, owner.darkTitleBar);
         }
 
@@ -566,7 +615,7 @@ public partial class MailForm
             if (content is null || IsDisposed)
                 return;
             int attempt = ++displayAttempt;
-            string fallback = content.PreviewTooLarge ? "This message body is too large to preview." :
+            string fallback = content.PreviewTooLarge ? "This message body is too large to preview. Press Ctrl+S to save the original email." :
                 string.IsNullOrWhiteSpace(content.Body) ? "No message body was available to preview." : MailPreviewText.Format(content.Body);
             if (string.IsNullOrEmpty(content.Html))
             {

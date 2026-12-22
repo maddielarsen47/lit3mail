@@ -51,7 +51,7 @@ internal static class ThemedPopup
             hover = SystemColors.Highlight;
         }
         ApplyColors(form, surface, chrome, ink, border, hover);
-        EntryBorderTheme.Apply(form, border);
+        EntryBorderTheme.Apply(form, border, chrome, ink);
     }
 
     private static void ApplyColors(Control control, Color surface, Color chrome, Color ink, Color border, Color hover)

@@ -147,7 +147,7 @@ public partial class MailForm
         {
             if (composeSession.ChangingSender || ComposeSender is not { } sender)
                 return;
-            sendMail.Enabled = sender.Mailbox is not null;
+            sendMail.Enabled = !loadingComposeFiles && sender.Mailbox is not null;
             ReplaceSignature(sender);
             if (composeSession.UsesDefaultReplyTo)
                 SetReplyTo(DefaultReplyTo(sender));
@@ -553,7 +553,7 @@ public partial class MailForm
                 allowImages ?? ShouldShowRemoteContent(mail.Id));
             return;
         }
-        if (composeSession.OperationPending)
+        if (loadingComposeFiles || composeSession.OperationPending)
             return;
 
         MailFileAttachment? originalFile = null;
@@ -600,7 +600,7 @@ public partial class MailForm
         string quotedDate = mail.Date.ToString("ddd, dd MMM yyyy HH:mm:ss zzz", System.Globalization.CultureInfo.InvariantCulture);
         SetComposeBody(folder.Account,
             $"{(isReply ? ComposeHtmlQuote.OriginalHeader : ComposeHtmlQuote.ForwardHeader)}\r\n{addressLines}"
-            + $"Date: {quotedDate}\r\nSubject: {mail.Subject}\r\n\r\n", quotedContent,
+            + $"Date: {quotedDate}\r\nSubject: {mail.Subject}\r\n\r\n", quotedContent with { AttachmentList = null },
             includeQuotedImages: allowImages ?? ShouldShowRemoteContent(mail.Id));
         composeSession.ShowQuoteImages = allowImages ?? (imagePermission == mail.Id);
         if (folder.Folder is { } sourceFolder)
@@ -617,12 +617,10 @@ public partial class MailForm
         {
             SetComposeAttachments([originalFile]);
         }
-        else if ((mail.Attachments || content.AttachmentList is { Count: > 0 }) &&
-            folder.Account.Mailbox is { } mailbox &&
-            (!isReply || ThemedPopup.Show(ComposeDialogOwner, "Include attachments from the original email?", Text,
-                MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes))
+        else if ((content.AttachmentList is { } list ? list.Count > 0 : mail.Attachments) &&
+            folder.Account.Mailbox is { } mailbox)
         {
-            await IncludeOriginalAttachmentsAsync(mailbox, mail.Id, content.AttachmentList);
+            await IncludeOriginalAttachmentsAsync(mailbox, mail.Id, content.AttachmentList, isReply);
         }
     }
 
@@ -632,7 +630,7 @@ public partial class MailForm
 
     private async Task LeaveComposeAsync()
     {
-        if (!composePage.Enabled || composeSession.OperationPending || closingComposeDraft)
+        if (!composePage.Enabled || loadingComposeFiles || composeSession.OperationPending || closingComposeDraft)
             return;
         closingComposeDraft = true;
         composePage.Enabled = false;
@@ -811,7 +809,7 @@ public partial class MailForm
 
     private async Task SendComposeAsync()
     {
-        if (composeSession.OperationPending)
+        if (loadingComposeFiles || composeSession.OperationPending)
             return;
 
         string recipient = composeTo.Text.Trim();
@@ -1063,7 +1061,7 @@ public partial class MailForm
             CreateReplyEditor().OpenNewCompose(account);
             return;
         }
-        if (composeSession.OperationPending)
+        if (loadingComposeFiles || composeSession.OperationPending)
             return;
         PopulateSenders(account);
         (composeTo.Text, composeCc.Text, composeBcc.Text, composeSubject.Text) = ("", "", "", "");
@@ -1187,7 +1185,7 @@ public partial class MailForm
 
     private async Task SaveComposeDraftAsync(bool closeOnLocalFallback = true)
     {
-        if (composeSession.OperationPending)
+        if (loadingComposeFiles || composeSession.OperationPending)
             return;
 
         var snapshot = DraftForSave(CaptureDraft());

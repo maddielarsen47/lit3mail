@@ -33,7 +33,8 @@ internal sealed record MailSummary(Guid Id, string Folder, bool Read, bool Star,
     string Subject, string CorrespondentName, DateTime Date,
     string FromAddress, string ToAddresses, string CcAddresses, string ReplyToAddress,
     bool HasPreviewHeaders = true, string BccAddresses = "", string ExplicitReplyToAddresses = "",
-    bool Replied = false, bool Forwarded = false, bool HasStandaloneImages = false, ReplyHeaders? ReplyThread = null, MailContact[]? Contacts = null, MessageProtocolDetails? Protocols = null)
+    bool Replied = false, bool Forwarded = false, bool HasStandaloneImages = false, ReplyHeaders? ReplyThread = null, MailContact[]? Contacts = null, MessageProtocolDetails? Protocols = null,
+    bool TnefOnly = false, bool SmimeSigned = false)
 {
     public string CorrespondentAddresses => GetCorrespondentAddresses();
 
@@ -81,7 +82,35 @@ internal sealed record MailSummary(Guid Id, string Folder, bool Read, bool Star,
 
 internal sealed record InlineMailImage(string ContentId, string MediaType, byte[] Bytes, string? ContentLocation = null);
 internal sealed record MailFileAttachment(string FileName, string MediaType, byte[] Bytes);
-internal sealed record MailAttachmentInfo(string PartId, string FileName, string MediaType);
+internal sealed record MailAttachmentInfo(string PartId, string FileName, string MediaType)
+{
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal byte[]? ExtractedBytes { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal Func<Stream, CancellationToken, Task>? CopyLocal { get; init; }
+    internal bool AvailableLocally => CopyLocal is not null || ExtractedBytes is not null;
+
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool StandaloneSignature { get; init; }
+
+    internal static bool IsSignaturePart(string? name, string mediaType) =>
+        mediaType.Equals("application/pkcs7-signature", StringComparison.OrdinalIgnoreCase) ||
+        mediaType.Equals("application/x-pkcs7-signature", StringComparison.OrdinalIgnoreCase) ||
+        name?.EndsWith(".p7s", StringComparison.OrdinalIgnoreCase) == true;
+
+    internal bool IsTnef => ExtractedBytes is null && IsTnefPart(FileName, MediaType);
+
+    internal static bool IsTnefPart(string? name, string mediaType) =>
+        string.Equals(name, "winmail.dat", StringComparison.OrdinalIgnoreCase) ||
+        mediaType.Equals("application/ms-tnef", StringComparison.OrdinalIgnoreCase) ||
+        mediaType.Equals("application/vnd.ms-tnef", StringComparison.OrdinalIgnoreCase);
+
+    internal Task CopyToAsync(IMailbox? mailbox, Guid id, Stream output, CancellationToken token) =>
+        ExtractedBytes is { } data ? output.WriteAsync(data, token).AsTask() :
+        CopyLocal is not null ? CopyLocal(output, token) :
+        mailbox is not null ? mailbox.DownloadAttachmentAsync(id, PartId, output, token) :
+            throw new InvalidOperationException("Connect to the mail server to download this attachment.");
+}
 
 internal sealed record MailContent(string Body, string? Html = null,
     IReadOnlyList<InlineMailImage>? InlineImages = null, IReadOnlyList<MailAttachmentInfo>? AttachmentList = null,

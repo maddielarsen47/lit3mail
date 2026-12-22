@@ -29,7 +29,7 @@ internal static class EntryBorderTheme
 {
     private static readonly ConditionalWeakTable<Control, BorderWindow> Borders = new();
 
-    internal static void Apply(Control root, Color border)
+    internal static void Apply(Control root, Color border, Color chrome, Color ink)
     {
         if (root is CheckBox { Appearance: Appearance.Normal } checkbox)
         {
@@ -49,6 +49,12 @@ internal static class EntryBorderTheme
         else if (root is ComboBox or NumericUpDown || root is TextBoxBase { BorderStyle: not BorderStyle.None })
         {
             // A single native border keeps the entry's layout and keyboard behavior intact.
+            if (root is ComboBox dropdown)
+            {
+                dropdown.FlatStyle = FlatStyle.Flat;
+                dropdown.BackColor = chrome;
+                dropdown.ForeColor = ink;
+            }
             if (root is TextBoxBase text)
                 text.BorderStyle = BorderStyle.FixedSingle;
             if (root is NumericUpDown number)
@@ -56,7 +62,7 @@ internal static class EntryBorderTheme
             Borders.GetValue(root, control => new BorderWindow(control)).SetColor(border);
         }
         foreach (Control child in root.Controls)
-            Apply(child, border);
+            Apply(child, border, chrome, ink);
     }
 
     private static void PaintCheckboxGlyph(object? sender, PaintEventArgs e)

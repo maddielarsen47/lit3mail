@@ -42,6 +42,7 @@ public partial class MailForm : Form, IMessageFilter
     private int previewRequest;
     private int htmlDisplayAttempt;
     private MailContent? previewContent;
+    private readonly SignatureIndicator previewSignature = new();
     private HtmlMailPreview? htmlPreview;
     private bool rebuildingRows;
 
@@ -311,7 +312,7 @@ public partial class MailForm : Form, IMessageFilter
 
         bool firstRun = accounts.Count == 0;
         if (firstRun)
-            accounts.Add(new MailAccount("Your Name", "", null));
+            accounts.Add(new MailAccount("User", "", null));
 
         InitializeComponent();
         using var iconStream = typeof(MailForm).Assembly.GetManifestResourceStream("Lit3Mail.Envelope.ico")!;
@@ -488,6 +489,7 @@ public partial class MailForm : Form, IMessageFilter
         preview.Controls.Add(previewBody);
         InitializeAttachmentControls();
         preview.Controls.Add(previewAttachmentPanel);
+        preview.Controls.Add(previewSignature);
         var previewActions = new FlowLayoutPanel
         {
             Anchor = AnchorStyles.Right, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
@@ -870,15 +872,6 @@ public partial class MailForm : Form, IMessageFilter
                 e.Cancel = true;
                 return;
             }
-            if (!e.Cancel && e.CloseReason == CloseReason.UserClosing)
-            {
-                if (!shutdownReady && settingsPage.Visible && pendingUpdate is null)
-                {
-                    e.Cancel = true;
-                    LeaveSettings();
-                    return;
-                }
-            }
 
             if (!e.Cancel && !shutdownReady && !composeSession.OperationPending &&
                 composeWindow is { Visible: true } && NeedsComposeCloseDecision())
@@ -1101,9 +1094,9 @@ public partial class MailForm : Form, IMessageFilter
         exact.TextAlign = ContentAlignment.MiddleCenter;
         exact.FlatAppearance.CheckedBackColor = selectedBackground;
         FitRemoteContentToggle();
-        EntryBorderTheme.Apply(this, border);
+        EntryBorderTheme.Apply(this, border, chrome, ink);
         if (composeWindow is not null)
-            EntryBorderTheme.Apply(composeWindow, border);
+            EntryBorderTheme.Apply(composeWindow, border, chrome, ink);
         foreach (var window in previewWindows)
             window.ApplyTheme(this);
         foreach (var window in Application.OpenForms.Cast<Form>().Append(this)
@@ -1904,7 +1897,18 @@ public partial class MailForm : Form, IMessageFilter
     {
         try
         {
-            return database!.LoadFolderCache(entry.Account.Id, folder, connectionKey);
+            var rows = database!.LoadFolderCache(entry.Account.Id, folder, connectionKey);
+            if (rows.Any(mail => mail.TnefOnly))
+            {
+                var paperclips = entry.Account.ResolvedPaperclips;
+                try
+                {
+                    foreach (var id in database.UnpackedFiles(entry.Account.Id, folder, connectionKey))
+                        paperclips.TryAdd(id, true);
+                }
+                catch (Microsoft.Data.Sqlite.SqliteException) { }
+            }
+            return rows;
         }
         catch (Exception error) when (error is Microsoft.Data.Sqlite.SqliteException or System.Text.Json.JsonException)
         {
@@ -1976,7 +1980,10 @@ public partial class MailForm : Form, IMessageFilter
     private void AdjustFolderCount(MailAccount account, string folder, int unreadDelta, int totalDelta)
     {
         if (account.Counts.GetValueOrDefault(folder) is { HasCounts: true } count)
-            SetFolderCount(account, folder, count.Unread + unreadDelta, Math.Max(0, count.Total + totalDelta));
+            // Saving a read flag already updates the cached row. Don't cancel prefetch
+            // and relist the entire folder every time the reader moves to the next mail.
+            SetFolderCount(account, folder, count.Unread + unreadDelta, Math.Max(0, count.Total + totalDelta),
+                listIsCurrent: totalDelta == 0);
     }
 
     private readonly Dictionary<(MailAccount, IMailbox), Task> folderCountRefreshes = new();
@@ -2054,7 +2061,7 @@ public partial class MailForm : Form, IMessageFilter
         {
             0 => Sort(rows, row => summary(row).Read, summary),
             1 => Sort(rows, row => summary(row).Star, summary),
-            2 => Sort(rows, row => summary(row).Attachments, summary),
+            2 => Sort(rows, row => ShowPaperclip(summary(row)), summary),
             3 => Sort(rows, row => summary(row).Subject, summary),
             4 => Sort(rows, row => GridCorrespondents(summary(row)), summary),
             _ => descending ? rows.OrderByDescending(row => summary(row).Date) : rows.OrderBy(row => summary(row).Date)
@@ -2178,10 +2185,39 @@ public partial class MailForm : Form, IMessageFilter
         return row;
     }
 
+    private bool ShowPaperclip(MailSummary mail) =>
+        SelectedFolder?.Account.ResolvedPaperclips.TryGetValue(mail.Id, out bool resolved) == true
+            ? resolved : mail.Attachments && !mail.TnefOnly;
+
+    private void UpdatePaperclip(MailAccount account, Guid messageId, bool hasFiles, string? unpackedFolder = null)
+    {
+        account.ResolvedPaperclips.TryRemove(messageId, out _);
+        account.ResolvedPaperclips.TryAdd(messageId, hasFiles);
+        if (unpackedFolder is not null && database is { } store)
+        {
+            string key = account.ConnectionKey();
+            _ = Task.Run(() =>
+            {
+                try { store.RememberUnpackedFiles(account.Id, unpackedFolder, key, messageId); }
+                catch (Exception error) when (error is Microsoft.Data.Sqlite.SqliteException or IOException or ObjectDisposedException) { }
+            });
+        }
+        if (IsDisposed || SelectedFolder?.Account != account)
+            return;
+        var row = messages.CurrentRow;
+        if (row?.Tag is not MailSummary current || current.Id != messageId)
+            row = messages.Rows.Cast<DataGridViewRow>().FirstOrDefault(r => r.Tag is MailSummary mail && mail.Id == messageId);
+        if (row is null || Equals(row.Cells[2].Value, hasFiles))
+            return;
+        row.Cells[2].Value = hasFiles;
+        if (sortColumn == 2 && !rebuildingRows)
+            SortPublishedRows();
+    }
+
     private void UpdateMessageRow(DataGridViewRow row, MailSummary mail)
     {
         string correspondents = GridCorrespondents(mail);
-        object[] values = [mail.Read, mail.Star, mail.Attachments, GridSubject(mail),
+        object[] values = [mail.Read, mail.Star, ShowPaperclip(mail), GridSubject(mail),
             correspondents, mail.Date.ToString(DateFormat)];
         row.Tag = mail;
         for (int index = 0; index < values.Length; index++)
@@ -2283,7 +2319,7 @@ public partial class MailForm : Form, IMessageFilter
         {
             saved = await update;
             if (readFlag && !IsDisposed && ReferenceEquals(entry.Account.Mailbox, mailbox) && IsLatestUpdate())
-                _ = RefreshFolderCounts(entry.Account, mailbox, true, token);
+                _ = RefreshFolderCounts(entry.Account, mailbox, false, token);
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception error)
@@ -2494,6 +2530,7 @@ public partial class MailForm : Form, IMessageFilter
             return;
         previewLoad?.Cancel();
         ResetPreviewAttachments();
+        previewSignature.ClearStatus();
         int request = ++previewRequest;
         previewContent = null;
         retryPreview.Hide();
@@ -2528,11 +2565,12 @@ public partial class MailForm : Form, IMessageFilter
             cachingMailbox.NearbyMessages = nearby.ToArray();
         }
         preview.Show();
+        previewSignature.BeginLoading(mail, mailbox as ServerMailbox);
         editDraft.Visible = entry.Folder == "Drafts" && !showingCachedFolder;
         moveMail.Enabled = deleteMail.Enabled = mailbox is not null;
 
         previewSubject.Text = mail.Subject;
-        previewDetails.Text = MessagePreviewDetails(mail);
+        previewDetails.Text = MessagePreviewDetails(mail, hasAttachments: false);
         previewDetails.SetContactToolTip(WithTooltipContacts(mail, entry.Account).ContactToolTip);
         if (mail.Attachments && !showingCachedFolder)
             ShowPreviewAttachmentsLoading();
@@ -2563,10 +2601,18 @@ public partial class MailForm : Form, IMessageFilter
                         if (!canLoadFromServer || cacheIsComplete)
                         {
                             DisplayMessageBody(mail, cached);
+                            CheckPreviewSignature(mail, cached, canLoadFromServer ? mailbox : null);
                             if (cached.AttachmentList is { } cachedAttachments)
-                                DisplayPreviewAttachments(cachedAttachments);
-                            else if (mailbox is not null && mail.Attachments && !showingCachedFolder)
+                            {
+                                if (mailbox is not null && canLoadFromServer && cachedAttachments.Any(file => file.IsTnef))
+                                    _ = LoadPreviewAttachmentsAsync(mailbox, mail.Id, request, cachedAttachments);
+                                else
+                                    DisplayPreviewAttachments(cachedAttachments, canLoadFromServer);
+                            }
+                            else if (canLoadFromServer && mailbox is not null && mail.Attachments && !showingCachedFolder)
                                 _ = LoadPreviewAttachmentsAsync(mailbox, mail.Id, request);
+                            else if (!canLoadFromServer && mail.Attachments && !mail.TnefOnly)
+                                ShowOfflineAttachments();
                             return;
                         }
 
@@ -2591,8 +2637,9 @@ public partial class MailForm : Form, IMessageFilter
                 return;
 
             DisplayMessageBody(mail, content);
+            CheckPreviewSignature(mail, content, mailbox);
             if (content.AttachmentList is { } attachments)
-                DisplayPreviewAttachments(attachments);
+                _ = LoadPreviewAttachmentsAsync(mailbox, mail.Id, request, attachments);
             else if (mail.Attachments)
                 _ = LoadPreviewAttachmentsAsync(mailbox, mail.Id, request);
             if (connectionKey is not null && !content.PreviewTooLarge)
@@ -2611,27 +2658,44 @@ public partial class MailForm : Form, IMessageFilter
         }
         finally
         {
+            if (request == previewRequest)
+                previewSignature.FinishLoading(mail.Id);
             if (ReferenceEquals(previewLoad, load))
                 previewLoad = null;
         }
     }
 
+    private void CheckPreviewSignature(MailSummary mail, MailContent content, IMailbox? mailbox)
+    {
+        // A cached selection can predate the current IMAP summary.
+        if (SelectedMessage is { SmimeSigned: true } current && current.Id == mail.Id)
+            mail = current;
+        if (!mail.SmimeSigned && mailbox is not ServerMailbox) return;
+        _ = previewSignature.CheckAsync(mail, content, mailbox as ServerMailbox, null, mailboxLifetime.Token, enclosed =>
+        {
+            DisplayMessageBody(mail, enclosed with { AttachmentList = previewContent?.AttachmentList });
+            return Task.CompletedTask;
+        });
+    }
+
     private void RefreshPreviewDetails(MailSummary mail, FolderEntry entry, IMailbox? mailbox)
     {
+        if (mail.SmimeSigned && !previewSignature.HasStatus && previewContent is { } content)
+            CheckPreviewSignature(mail, content, mailbox);
         editDraft.Visible = entry.Folder == "Drafts" && !showingCachedFolder;
         moveMail.Enabled = deleteMail.Enabled = mailbox is not null;
         if (previewSubject.Text != mail.Subject)
             previewSubject.Text = mail.Subject;
-        string details = MessagePreviewDetails(mail);
+        string details = MessagePreviewDetails(mail, previewAttachmentPicker.Items.Count > 0);
         previewDetails.SetContactToolTip(WithTooltipContacts(mail, entry.Account).ContactToolTip);
         if (previewDetails.Text != details)
             previewDetails.Text = details;
-        if (mail.Attachments && previewAttachmentPicker.Items.Count == 0 &&
+        if (mail.Attachments && previewContent?.AttachmentList is not { Count: 0 } && previewAttachmentPicker.Items.Count == 0 &&
             previewAttachmentLoad is null && mailbox is not null)
             _ = LoadPreviewAttachmentsAsync(mailbox, mail.Id, previewRequest);
     }
 
-    private static string MessagePreviewDetails(MailSummary mail)
+    private static string MessagePreviewDetails(MailSummary mail, bool hasAttachments)
     {
         var details = new List<string>();
         if (mail.HasPreviewHeaders)
@@ -2644,7 +2708,7 @@ public partial class MailForm : Form, IMessageFilter
                 details.Add($"Bcc: {mail.BccAddresses}");
         }
         details.Add(mail.Date.ToString(DateFormat));
-        if (mail.Attachments)
+        if (hasAttachments)
             details.Add("Has attachments");
         return string.Join("  ·  ", details);
     }
@@ -2659,7 +2723,7 @@ public partial class MailForm : Form, IMessageFilter
         {
             if (previous is null || !string.IsNullOrEmpty(previous.Html) || previous.Body != content.Body ||
                 previous.PreviewTooLarge != content.PreviewTooLarge)
-                SetPreviewBody(content.PreviewTooLarge ? "This message body is too large to preview." :
+                SetPreviewBody(content.PreviewTooLarge ? "This message body is too large to preview. Press Ctrl+S to save the original email." :
                     string.IsNullOrWhiteSpace(content.Body) ? "No message body was available to preview." : content.Body);
         }
         else if (content.Html != previous?.Html || previous?.Body != content.Body && previewBody.Visible ||

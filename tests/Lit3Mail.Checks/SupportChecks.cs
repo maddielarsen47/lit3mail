@@ -28,6 +28,12 @@ internal static partial class Program
         Check(store.LoadAccounts().Single(item => item.Id == identityId).SenderName == "Changed sender", "Sender Name updates persist");
         store.SaveAccounts([], [identityId]);
         using var form = new MailForm(store);
+        var pages = (Panel)typeof(MailForm).GetField("accountPages", Instance)!.GetValue(form)!;
+        var labels = pages.Controls.OfType<Panel>().SelectMany(page => page.Controls.OfType<TableLayoutPanel>())
+            .SelectMany(table => table.Controls.OfType<Label>());
+        long fileBytes = new FileInfo(Path.Combine(folder, "support.db")).Length;
+        Check(labels.Any(label => label.Text == $"support.db ({fileBytes / 1024d:N1} KiB)"),
+            "General settings show the active database filename and size");
         var type = typeof(MailForm).GetNestedType("MailAccount", System.Reflection.BindingFlags.NonPublic)!;
         var account = Activator.CreateInstance(type, ["PRIVATE ACCOUNT", "private@example.test", null])!;
         void Set(string name, object value) => type.GetProperty(name)!.SetValue(account, value);

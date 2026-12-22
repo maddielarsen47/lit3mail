@@ -26,7 +26,7 @@ public partial class MailForm
         if (composeAutoSaveTask is { } pending)
             await pending;
         if (database is null || IsDisposed || Disposing || composeSession.OperationPending ||
-            composeSession.LoadingDraft || choosingComposeFiles || !composePage.Enabled ||
+            composeSession.LoadingDraft || choosingComposeFiles || loadingComposeFiles || !composePage.Enabled ||
             composeWindow is not { Visible: true } || composeSession.Baseline is not { } baseline)
             return false;
         var snapshot = CaptureDraft();

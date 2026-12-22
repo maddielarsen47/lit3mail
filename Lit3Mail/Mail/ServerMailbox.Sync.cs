@@ -95,7 +95,7 @@ internal sealed partial class ServerMailbox
                 if (publishBatch is not null && merged.Count > 0)
                     publishBatch(SelectSyncMessages(merged, limit));
                 var request = new FetchRequest(MessageSummaryItems.UniqueId | MessageSummaryItems.Envelope |
-                    MessageSummaryItems.Flags | MessageSummaryItems.InternalDate | MessageSummaryItems.BodyStructure,
+                    MessageSummaryItems.Flags | MessageSummaryItems.InternalDate | MessageSummaryItems.BodyStructure | MessageSummaryItems.Size,
                     MessageProtocolDetails.HeaderNames);
                 var missing = live.OrderByDescending(uid => uid.Id).Take(limit ?? int.MaxValue)
                     .Where(uid => !merged.TryGetValue(uid, out var cached) || cached.Contacts is null || cached.Protocols is null).ToArray();

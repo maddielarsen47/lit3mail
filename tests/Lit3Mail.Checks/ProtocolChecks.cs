@@ -9,11 +9,117 @@ using Org.BouncyCastle.Crypto;
 
 internal static partial class Program
 {
+    private static void CheckSignedAttachments()
+    {
+        CheckSmimeVerification();
+        foreach (string type in new[] { "pkcs7-signature", "x-pkcs7-signature", "octet-stream" })
+        {
+            var signature = new BodyPartBasic(new ContentType("application", type), "2")
+            {
+                ContentDisposition = new ContentDisposition("attachment") { FileName = "smime.p7s" }
+            };
+            var signed = new BodyPartMultipart(new ContentType("multipart", "signed"), "",
+                [new BodyPartText(new ContentType("text", "plain"), "1"), signature]);
+            var summary = new MessageSummary(0) { Body = signed };
+            Check(SmimeVerification.HasSignature(summary), "Signed body detected from the signature part or its filename");
+            Check(summary.Attachments.Any() && ServerMailbox.DescribeAttachments(summary).Count == 0,
+                $"Detached {type} signature does not appear as a file");
+            var mixed = new BodyPartMultipart(new ContentType("multipart", "mixed"), "",
+                [signed, new BodyPartBasic(new ContentType("application", "pdf"), "3")
+                {
+                    ContentDisposition = new ContentDisposition("attachment") { FileName = "report.pdf" }
+                }]);
+            summary.Body = mixed;
+            Check(SmimeVerification.HasSignature(summary), "Signature indicator recognizes signed content under a mixed wrapper");
+            var endpoint = new MailEndpoint("mail.example.test", 993, "test", "", false);
+            var mailbox = new ServerMailbox(endpoint, endpoint);
+            Guid id = Guid.NewGuid();
+            typeof(ServerMailbox).GetMethod("RememberPreviewStructure", Instance, [typeof(Guid), typeof(IMessageSummary)])!
+                .Invoke(mailbox, [id, summary]);
+            Check(mailbox.HasKnownSignature(id) && !mailbox.HasKnownSignature(Guid.NewGuid()),
+                "Fresh preview metadata recovers a signature missing from an old cached summary");
+            Check(ServerMailbox.DescribeAttachments(summary).Single().FileName == "report.pdf",
+                "Nested signed message keeps ordinary files");
+            signed.ContentType.MediaSubtype = "mixed";
+            Check(!SmimeVerification.HasSignature(summary), "A standalone .p7s does not mark a message as signed");
+            Check(ServerMailbox.DescribeAttachments(summary).Any(file => file.StandaloneSignature &&
+                file.FileName == "smime.p7s"), "A separately attached signature stays available");
+        }
+        using var message = new MimeMessage
+        {
+            Body = new Multipart("signed")
+            {
+                new TextPart("plain") { Text = "Example" },
+                new MimePart("application", "pkcs7-signature") { FileName = "smime.p7s", IsAttachment = true }
+            }
+        };
+        Check(message.Attachments.Any() && !ServerMailbox.FileAttachments(message).Any(),
+            "Full MIME messages exclude detached signatures from files");
+    }
+
+    private static void CheckSmimeVerification()
+    {
+        using var key = RSA.Create(2048);
+        var request = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+            "CN=Test, E=signer@example.test", key, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        using var cert = request.CreateSelfSigned(DateTimeOffset.UtcNow.AddDays(-1), DateTimeOffset.UtcNow.AddDays(1));
+        using var context = new TemporarySecureMimeContext { CheckCertificateRevocation = false };
+        var signer = new CmsSigner(cert) { DigestAlgorithm = DigestAlgorithm.Sha256 };
+        using var mail = new MimeMessage();
+        mail.From.Add(new MailboxAddress("Test", "signer@example.test"));
+        mail.Body = MultipartSigned.Create(context, signer, new TextPart("plain") { Text = "Original body" });
+        SignatureResult Verify(bool changed = false)
+        {
+            using var bytes = new MemoryStream();
+            var options = FormatOptions.Default.Clone();
+            options.NewLineFormat = NewLineFormat.Dos;
+            mail.WriteTo(options, bytes);
+            var data = bytes.ToArray();
+            if (changed)
+                data[data.AsSpan().IndexOf("Original body"u8)] = (byte)'X';
+            using var input = new MemoryStream(data);
+            using var parsed = MimeMessage.Load(input);
+            var content = ServerMailbox.ReadMessageContentAsync(parsed, default).GetAwaiter().GetResult();
+            input.Position = 0;
+            return Task.Run(() => SmimeVerification.CheckAsync(input, mail.From.ToString(), content, default)).GetAwaiter().GetResult();
+        }
+        var valid = Verify();
+        Check(valid.State == SignatureState.TrustUnconfirmed && valid.Details.Contains("using local data") && valid.Details.Contains("signature matches"),
+            "Intact signature with a self-signed certificate is untrusted");
+        Check(Verify(changed: true).State == SignatureState.Invalid, "Modified signed body is invalid");
+        var signedBody = mail.Body;
+        mail.Body = new Multipart("mixed") { signedBody, new TextPart("plain") { Text = "Unsigned footer" } };
+        var wrapped = Verify();
+        Check(wrapped.State == SignatureState.Unverified && wrapped.Details.Contains("Only part") &&
+            wrapped.Details.Contains("signature matches"), "Wrapped signature details identify the limited scope");
+        mail.Body = signedBody;
+        mail.From.Clear();
+        mail.From.Add(MailboxAddress.Parse("other@example.test"));
+        var mismatch = Verify();
+        Check(mismatch.State == SignatureState.Unverified && mismatch.Details.Contains("From address"), "Signer and sender must match");
+        mail.Body = ApplicationPkcs7Mime.Sign(context, signer, new TextPart("plain") { Text = "Enclosed body" });
+        Check(Verify().Encapsulated?.Body.Contains("Enclosed body") == true, "Opaque signed mail exposes its enclosed body");
+    }
+
     private static void CheckProtocolCompose(string folder)
     {
+        CheckSignedAttachments();
         Directory.CreateDirectory(folder);
         using var store = new LocalDatabase(Path.Combine(folder, "ui.db"));
         using var form = new MailForm(store);
+        var accountId = store.LoadAccounts().First().Id;
+        var messageId = Guid.NewGuid();
+        var signature = new MailAttachmentInfo("2", "smime.p7s", "application/pkcs7-signature");
+        MailContent? RoundTrip(MailAttachmentInfo file)
+        {
+            store.SaveMessageBody(accountId, "Inbox", "test", messageId,
+                new MailContent("Cached text", Html: "", InlineImages: [], AttachmentList: [file]), completePreview: true);
+            return store.LoadMessageBody(accountId, "Inbox", "test", messageId);
+        }
+        Check(RoundTrip(signature) is { Body: "Cached text", AttachmentList: null },
+            "Older cached signatures trigger a fresh attachment lookup while retaining the message body");
+        Check(RoundTrip(signature with { StandaloneSignature = true })?.AttachmentList is [{ FileName: "smime.p7s" }],
+            "Separately attached signatures survive preview caching");
         _ = form.Handle;
         object Field(string name) => typeof(MailForm).GetField(name, Instance)!.GetValue(form)!;
         var delivery = (CheckBox)Field("requestDelivery"); var read = (CheckBox)Field("requestReadReceipt");

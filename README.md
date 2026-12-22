@@ -30,10 +30,16 @@ The software is provided as-is, without warranty.
 3. Create shortcuts as desired to Lit3Mail.exe, and run it. If Windows says it protected your PC by preventing it running, click More info, then Run anyway: Lit3Mail isn't code-signed for Windows yet, so SmartScreen doesn't know about it.
 4. Configure your account details in **Settings**.
 
+Click a Settings section heading or focus it and press Space to expand or collapse it.
+New accounts show both mail server sections. For connected accounts, expand
+**Incoming mail · IMAP** or **Outgoing mail · SMTP** to edit server details.
+
 For Gmail, enable **2-Step Verification** in your Google Account and generate
 an [App Password](https://support.google.com/accounts/answer/185833) for
 Lit3Mail. Use that App Password in both password fields. New accounts default to
 `imap.gmail.com` on port 993 and `smtp.gmail.com` on port 465 with implicit TLS.
+For other providers, choose **Implicit TLS (SSL/TLS)** or **STARTTLS (required)**
+and the corresponding port specified by your provider. Both modes require encryption.
 
 ### Updates
 - Under **Settings** > **General**, use **Register in Installed apps** to list
@@ -49,6 +55,14 @@ Lit3Mail. Use that App Password in both password fields. New accounts default to
 - For manual updates, delete all files in the program folder, then extract the ZIP to replace.
 
 ### Read and manage mail
+
+- Open a saved EML file to read it and open or save its included attachments
+  without connecting to a mailbox. For messages cached from the server, file names
+  may be available offline even when the files still need to be downloaded.
+- Select the S/MIME status above a signed message to see the signer and certificate.
+  An amber **Signature valid — certificate trust unconfirmed** means the signature
+  and sender address match, but Windows could not confirm trust using local data.
+  Checking a server message may require downloading the original email.
 
 - Lit3Mail refreshes inboxes once per minute, and performs full refresh 
   every 10 minutes, while open.
@@ -95,6 +109,8 @@ Lit3Mail. Use that App Password in both password fields. New accounts default to
   Windows user. Use **Forget saved sign-in** in Settings to remove them.
 - The app's local database location is configurable in **Settings**. Default: 
   `%LOCALAPPDATA%\Lit3Mail\lit3mail.db`
+  Lit3Mail stores cached mail, contacts and local drafts in this database without
+  application-level encryption. Keep the folder and its backups private.
   
 ### Automatic saving and closing drafts
 
@@ -149,6 +165,12 @@ Built in C#, WinForms, for Windows, using the [.NET 10 SDK](https://dotnet.micro
 The [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)
 provides HTML previews. Lit3Mail can display the plain-text version if the
 runtime is unavailable.
+
+Before publishing a release, restore dependencies, run
+`dotnet list Lit3Mail/Lit3Mail.csproj package --vulnerable --include-transitive`
+and review any advisories. Build and run the regression checks in
+`tests/Lit3Mail.Checks`, including the separate protocol UI, preview recovery,
+folder selection and reply window checks.
 
 ### Architecture and storage
 

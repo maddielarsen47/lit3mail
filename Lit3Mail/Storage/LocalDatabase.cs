@@ -72,13 +72,14 @@ internal sealed partial class LocalDatabase(string path) : IDisposable
     internal const int FolderCacheLimit = 1000;
     private const int MaxCachedBodyPartBytes = 4 * 1024 * 1024;
     private const int MaxOpenedPreviewCacheBytes = 128 * 1024 * 1024;
-    private const int SchemaVersion = 25;
+    private const int SchemaVersion = 26;
 
     private sealed record CachedMessage(Guid Id, bool Read, bool Star, bool Attachments,
         string Subject, string Correspondents, DateTime Date,
         string? From = null, string? To = null, string? Cc = null, string? Bcc = null,
         string? ReplyTarget = null, string? ExplicitReplyTo = null, bool Replied = false, bool Forwarded = false,
-        bool HasStandaloneImages = false, ReplyHeaders? ReplyThread = null, MailContact[]? Contacts = null, MessageProtocolDetails? Protocols = null)
+        bool HasStandaloneImages = false, ReplyHeaders? ReplyThread = null, MailContact[]? Contacts = null, MessageProtocolDetails? Protocols = null,
+        bool TnefOnly = false, bool SmimeSigned = false)
     {
         public static CachedMessage FromSummary(MailSummary summary) =>
             new(summary.Id, summary.Read, summary.Star, summary.Attachments,
@@ -89,19 +90,19 @@ internal sealed partial class LocalDatabase(string path) : IDisposable
                 summary.HasPreviewHeaders ? summary.BccAddresses : null,
                 summary.HasPreviewHeaders ? summary.ReplyToAddress : null,
                 summary.HasPreviewHeaders ? summary.ExplicitReplyToAddresses : null, summary.Replied, summary.Forwarded,
-                summary.HasStandaloneImages, summary.ReplyThread, summary.Contacts, summary.Protocols);
+                summary.HasStandaloneImages, summary.ReplyThread, summary.Contacts, summary.Protocols, summary.TnefOnly, summary.SmimeSigned);
 
         public MailSummary ToSummary(string folder)
         {
             if (From is not null && To is not null && Cc is not null)
                 return new(Id, folder, Read, Star, Attachments, Subject, "", Date, From, To, Cc, ReplyTarget ?? From,
                     BccAddresses: Bcc ?? "", ExplicitReplyToAddresses: ExplicitReplyTo ?? "",
-                    Replied: Replied, Forwarded: Forwarded, HasStandaloneImages: HasStandaloneImages, ReplyThread: ReplyThread, Contacts: Contacts, Protocols: Protocols);
+                    Replied: Replied, Forwarded: Forwarded, HasStandaloneImages: HasStandaloneImages, ReplyThread: ReplyThread, Contacts: Contacts, Protocols: Protocols, TnefOnly: TnefOnly, SmimeSigned: SmimeSigned);
 
             bool outgoing = folder is "Sent" or "Drafts";
             return new(Id, folder, Read, Star, Attachments, Subject, "", Date,
                 outgoing ? "" : Correspondents, outgoing ? Correspondents : "", "", "", HasPreviewHeaders: false,
-                Replied: Replied, Forwarded: Forwarded, HasStandaloneImages: HasStandaloneImages, ReplyThread: ReplyThread, Contacts: Contacts, Protocols: Protocols);
+                Replied: Replied, Forwarded: Forwarded, HasStandaloneImages: HasStandaloneImages, ReplyThread: ReplyThread, Contacts: Contacts, Protocols: Protocols, TnefOnly: TnefOnly, SmimeSigned: SmimeSigned);
         }
     }
 
@@ -112,6 +113,7 @@ internal sealed partial class LocalDatabase(string path) : IDisposable
     private static string PendingFolderSetting => Path.Combine(DefaultFolder, "pending-data-folder.txt");
 
     public string DataFolder => Path.GetDirectoryName(path)!;
+    public FileInfo DataFile => new(path);
 
     public static LocalDatabase ForCurrentUser()
     {
@@ -269,7 +271,7 @@ internal sealed partial class LocalDatabase(string path) : IDisposable
                     expanded INTEGER NOT NULL
                 );
                 INSERT INTO accounts VALUES (
-                    $id, 'Your Name', '', '', '', '', $incoming, 993, '', 0, $outgoing, 465, '', 0, 1
+                    $id, 'User', '', '', '', '', $incoming, 993, '', 0, $outgoing, 465, '', 0, 1
                 );
                 PRAGMA user_version = 2;
                 """;
@@ -554,6 +556,18 @@ internal sealed partial class LocalDatabase(string path) : IDisposable
         if (version < 25)
         {
             command.CommandText = "ALTER TABLE accounts ADD COLUMN sender_name TEXT NOT NULL DEFAULT ''; PRAGMA user_version = 25;";
+            command.ExecuteNonQuery();
+        }
+
+        if (version < 26)
+        {
+            command.CommandText = """
+                CREATE TABLE IF NOT EXISTS unpacked_files (
+                    account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+                    folder TEXT NOT NULL, connection_key TEXT NOT NULL, message_id TEXT NOT NULL,
+                    PRIMARY KEY (account_id, folder, connection_key, message_id));
+                PRAGMA user_version = 26;
+                """;
             command.ExecuteNonQuery();
         }
 
@@ -957,6 +971,9 @@ internal sealed partial class LocalDatabase(string path) : IDisposable
                 WHERE account_id = $account AND folder = $folder AND
                     (connection_key <> $connection OR
                      (inline_images IS NULL AND message_id NOT IN (SELECT value FROM json_each($retained))));
+                DELETE FROM unpacked_files
+                WHERE account_id = $account AND folder = $folder AND
+                    (connection_key <> $connection OR message_id NOT IN (SELECT value FROM json_each($retained)));
                 """;
             command.Parameters.AddWithValue("$retained", JsonSerializer.Serialize(newest.Select(message => message.Id)));
             command.ExecuteNonQuery();
@@ -1199,6 +1216,32 @@ internal sealed partial class LocalDatabase(string path) : IDisposable
         command.Parameters.AddWithValue("$draft", draft.ToString());
     }
 
+    internal void RememberUnpackedFiles(Guid account, string folder, string connectionKey, Guid message)
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        AddFolderParameters(command, account, folder, connectionKey);
+        command.Parameters.AddWithValue("$message", message.ToString());
+        command.CommandText = "INSERT OR IGNORE INTO unpacked_files VALUES ($account, $folder, $connection, $message)";
+        command.ExecuteNonQuery();
+    }
+
+    internal IEnumerable<Guid> UnpackedFiles(Guid account, string folder, string connectionKey)
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        AddFolderParameters(command, account, folder, connectionKey);
+        command.CommandText = """
+            SELECT message_id FROM unpacked_files
+            WHERE account_id = $account AND folder = $folder AND connection_key = $connection
+            """;
+        using var reader = command.ExecuteReader();
+        while (reader.Read())
+            if (Guid.TryParse(reader.GetString(0), out var id)) yield return id;
+    }
+
+    // Retain the completion timestamp when the image budget evicts a preview.
+    // Only explicit opens should re-fetch those images.
     public HashSet<Guid> GetCachedMessageBodies(Guid account, string folder, string connectionKey)
     {
         using var connection = Open();
@@ -1207,7 +1250,7 @@ internal sealed partial class LocalDatabase(string path) : IDisposable
         command.CommandText = """
             SELECT message_id FROM message_body_cache
             WHERE account_id = $account AND folder = $folder AND connection_key = $connection
-              AND html IS NOT NULL AND inline_images IS NOT NULL AND attachment_list IS NOT NULL
+              AND html IS NOT NULL AND preview_cached_at IS NOT NULL AND attachment_list IS NOT NULL
             """;
         AddFolderParameters(command, account, folder, connectionKey);
         using var reader = command.ExecuteReader();
@@ -1247,6 +1290,11 @@ internal sealed partial class LocalDatabase(string path) : IDisposable
         {
             try { attachments = JsonSerializer.Deserialize<MailAttachmentInfo[]>(reader.GetString(3)); }
             catch (JsonException) { }
+            // Older lists don't record whether a signature was part of multipart/signed.
+            // Keep the cached body and let the mailbox refresh just the attachment metadata.
+            if (attachments?.Any(file => !file.StandaloneSignature &&
+                MailAttachmentInfo.IsSignaturePart(file.FileName, file.MediaType)) == true)
+                attachments = null;
         }
         return new MailContent(reader.GetString(0), Html: reader.IsDBNull(1) ? null : reader.GetString(1),
             InlineImages: images, AttachmentList: attachments);
@@ -1258,7 +1306,7 @@ internal sealed partial class LocalDatabase(string path) : IDisposable
 
     public void SaveMessageBodies(Guid account, string folder, string connectionKey,
         IReadOnlyList<(Guid Id, MailContent Content)> bodies, bool onlyIfMissing, bool completePreview = false,
-        DateTimeOffset? cachePriority = null)
+        IReadOnlyDictionary<Guid, DateTime>? messageDates = null)
     {
         using var connection = Open();
         using var transaction = connection.BeginTransaction();
@@ -1313,7 +1361,8 @@ internal sealed partial class LocalDatabase(string path) : IDisposable
             body.Value = content.Body;
             html.Value = content.Html ?? "";
             images.Value = completePreview ? JsonSerializer.SerializeToUtf8Bytes(content.InlineImages ?? []) : DBNull.Value;
-            cachedAt.Value = completePreview ? (cachePriority ?? DateTimeOffset.UtcNow).ToUnixTimeMilliseconds() : DBNull.Value;
+            cachedAt.Value = completePreview ? (messageDates is null ? DateTimeOffset.UtcNow :
+                new DateTimeOffset(messageDates[id].ToUniversalTime())).ToUnixTimeMilliseconds() : DBNull.Value;
             attachmentsParameter.Value = completePreview && content.AttachmentList is not null
                 ? JsonSerializer.Serialize(content.AttachmentList) : DBNull.Value;
             command.ExecuteNonQuery();
@@ -1335,7 +1384,7 @@ internal sealed partial class LocalDatabase(string path) : IDisposable
                       AND retained.connection_key = preview.connection_key
                       AND json_extract(summary.value, '$.Id') = preview.message_id
                 );
-                UPDATE message_body_cache SET inline_images = NULL, preview_cached_at = NULL WHERE rowid IN (
+                UPDATE message_body_cache SET inline_images = NULL WHERE rowid IN (
                     SELECT rowid FROM (
                         SELECT rowid, sum(length(inline_images) + octet_length(body) + octet_length(html)) OVER (
                             ORDER BY preview_cached_at DESC, rowid DESC

@@ -100,7 +100,7 @@ internal static partial class Program
         var commands = new List<string>();
         var server = Task.Run(async () =>
         {
-            for (int pass = 0; pass < 6; pass++)
+            for (int pass = 0; pass < 8; pass++)
             {
                 using var socket = await listener.AcceptTcpClientAsync(lifetime.Token);
                 await using var stream = new SslStream(socket.GetStream(), false);
@@ -125,6 +125,14 @@ internal static partial class Program
                         continue;
                     }
                     else if (command.StartsWith("UID SEARCH")) await writer.WriteLineAsync("* SEARCH " + string.Join(" ", Enumerable.Range(1, count)));
+                    else if (pass == 7 && command.Contains("BODY.PEEK[]"))
+                    {
+                        for (int uid = 1; uid <= count; uid++)
+                        {
+                            string raw = $"Content-Type: text/plain; charset=utf-8\r\n\r\nmail{uid}";
+                            await writer.WriteLineAsync($"* {uid} FETCH (UID {uid} BODY[] {{{raw.Length}}}\r\n{raw})");
+                        }
+                    }
                     else if (pass == 4 && command.Contains("BODY.PEEK[TEXT]"))
                     {
                         string body = new string('x', 4 * 1024 * 1024) + "needle";
@@ -148,7 +156,8 @@ internal static partial class Program
                                 string title = pass == 2 ? "Replacement mailbox " + uid : "Message " + uid;
                                 string headers = "Message-ID: <" + uid + "@example.test>\r\n\r\n";
                                 string envelope = $"(\"Thu, 03 Dec 2026 08:00:00 +0800\" \"{title}\" ((NIL NIL \"sender\" \"example.test\")) NIL NIL ((NIL NIL \"reader\" \"example.test\")) NIL NIL NIL \"<{uid}@example.test>\")";
-                                await writer.WriteAsync($"* {uid} FETCH (UID {uid} FLAGS ({flags}) INTERNALDATE \"03-Dec-2026 08:00:00 +0800\" ENVELOPE {envelope} BODYSTRUCTURE (\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" {(pass == 4 ? 4194310 : 5)} 1) BODY[HEADER.FIELDS (MESSAGE-ID)] {{{headers.Length}}}\r\n{headers})\r\n");
+                                string size = pass == 6 && command.Contains("RFC822.SIZE") ? "RFC822.SIZE 48 " : "";
+                                await writer.WriteAsync($"* {uid} FETCH (UID {uid} {size}FLAGS ({flags}) INTERNALDATE \"03-Dec-2026 08:00:00 +0800\" ENVELOPE {envelope} BODYSTRUCTURE (\"TEXT\" \"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"7BIT\" {(pass == 4 ? 4194310 : 5)} 1) BODY[HEADER.FIELDS (MESSAGE-ID)] {{{headers.Length}}}\r\n{headers})\r\n");
                             }
                         }
                     }
@@ -198,10 +207,24 @@ internal static partial class Program
             var confirmed = await search.SearchAsync("Inbox", MailSearch.Parse("needle"), found, lifetime.Token);
             Check(confirmed.Single() == found.Single(), "Search All reuses a live cached match without another IMAP fetch");
         }
+        var batchMailbox = new ServerMailbox(endpoint, endpoint, Client);
+        var recent = await batchMailbox.ListAsync("Inbox", "", lifetime.Token);
+        var ordered = MailForm.PrioritizePreviews([recent[0] with { Read = true }, recent[1], recent[2]],
+            new HashSet<Guid>(), new HashSet<Guid> { recent[2].Id }, inbox: true);
+        Check(ordered.SequenceEqual([recent[2].Id, recent[1].Id, recent[0].Id]), "Inbox prioritizes arrivals, then unread mail");
+        var batched = new List<Guid>();
+        await foreach (var item in batchMailbox.PrefetchContentsAsync(ordered, lifetime.Token))
+        {
+            batched.Add(item.Id);
+            Check(ReferenceEquals(item.Content, await batchMailbox.LoadContentAsync(item.Id, lifetime.Token)),
+                "Opening a batched message shares its in-flight preview");
+        }
         await server;
+        Check(batched.SequenceEqual(ordered) && commands.Count(line => line.Contains("BODY.PEEK[]")) == 1,
+            "Three small previews use one read-only IMAP fetch and retain priority order");
         Check(previews.SequenceEqual(["mail2", "mail3", "mail1"]),
             "Prefetch follows selection changes between messages and finishes the backlog once");
-        Check(commands.Count(command => command.Contains("BODYSTRUCTURE")) == 4,
+        Check(commands.Count(command => command.Contains("BODYSTRUCTURE")) == 5,
             "Prefetch does not request BODYSTRUCTURE again after listing");
         Check(commands.Where(command => command.Contains("HEADER.FIELDS")).All(command => command.Contains("BODY.PEEK[")),
             "Fetching protocol headers does not mark messages as read");

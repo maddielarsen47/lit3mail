@@ -3,7 +3,8 @@ namespace Lit3Mail;
 public partial class MailForm
 {
     private sealed record CacheWork(MailAccount Account, ServerMailbox Mailbox, string Folder,
-        string ConnectionKey, IReadOnlyList<MailSummary>? Summaries, bool ListOnly = false);
+        string ConnectionKey, IReadOnlyList<MailSummary>? Summaries, bool ListOnly = false,
+        IReadOnlySet<Guid>? Arrivals = null);
 
     private readonly LinkedList<CacheWork> cacheQueue = new();
     private readonly HashSet<ServerMailbox> scheduledMailboxes = [];
@@ -29,13 +30,13 @@ public partial class MailForm
         ResumeBackgroundCache();
     }
 
-    private void QueueArrivalCache(MailAccount account, string folder = "Inbox")
+    private void QueueArrivalCache(MailAccount account, string folder, IReadOnlySet<Guid> arrivals)
     {
         if (backgroundShutdown || database is null || IsDisposed || account.Mailbox is not ServerMailbox)
             return;
         // New arrivals should not wait for the older folder currently being downloaded.
         PauseBackgroundCacheForFolderLoad();
-        QueueBackgroundCache(new FolderEntry(account, folder));
+        QueueBackgroundCache(new FolderEntry(account, folder), arrivals: arrivals);
     }
 
     private void PauseBackgroundCacheForFolderLoad()
@@ -49,24 +50,32 @@ public partial class MailForm
         activeCacheCancellation?.Cancel();
     }
 
-    private void ResumeBackgroundCache()
+    private void ResumeBackgroundCache(CacheWork? readyInbox = null)
     {
-        if (!backgroundShutdown && database is not null && !IsDisposed && folderLoad is null && !preparingMailReminders && !recoveringFromSleep && !updatingMessageFolders &&
+        if (!backgroundShutdown && database is not null && !IsDisposed && (folderLoad is null || readyInbox is not null) && !preparingMailReminders && !recoveringFromSleep && !updatingMessageFolders &&
             cacheQueue.Count > 0 && !processingCache)
-            _ = ProcessCacheQueueAsync(database);
+            _ = ProcessCacheQueueAsync(database, readyInbox);
     }
 
-    private void QueueBackgroundCache(FolderEntry? current = null, IReadOnlyList<MailSummary>? summaries = null)
+    private void QueueBackgroundCache(FolderEntry? current = null, IReadOnlyList<MailSummary>? summaries = null,
+        IReadOnlySet<Guid>? arrivals = null)
     {
         if (backgroundShutdown || database is null || IsDisposed)
             return;
 
+        CacheWork? readyInbox = null;
         if (current is { Account.Mailbox: ServerMailbox mailbox, Folder: { } folder })
         {
             var node = FindQueuedCacheWork(mailbox, folder);
+            if (node?.Value.Arrivals is { } previous)
+                arrivals = arrivals is null ? previous : previous.Concat(arrivals).ToHashSet();
             if (node is not null)
                 cacheQueue.Remove(node);
-            cacheQueue.AddFirst(new CacheWork(current.Account, mailbox, folder, current.Account.ConnectionKey(), summaries));
+            var work = new CacheWork(current.Account, mailbox, folder, current.Account.ConnectionKey(), summaries, Arrivals: arrivals);
+            cacheQueue.AddFirst(work);
+            // Once inbox headers are published we can warm bodies while counts and the first preview load.
+            if (folder == "Inbox" && summaries is not null)
+                readyInbox = work;
         }
 
         foreach (var account in accounts)
@@ -81,7 +90,7 @@ public partial class MailForm
             }
         }
 
-        ResumeBackgroundCache();
+        ResumeBackgroundCache(readyInbox);
     }
 
     private LinkedListNode<CacheWork>? FindQueuedCacheWork(ServerMailbox mailbox, string folder, bool listOnly = false)
@@ -105,24 +114,33 @@ public partial class MailForm
             var queued = FindQueuedCacheWork(mailbox, "Inbox");
             if (queued is not null)
                 cacheQueue.Remove(queued);
-            cacheQueue.AddFirst(new CacheWork(account, mailbox, "Inbox", account.ConnectionKey(), null));
+            cacheQueue.AddFirst(new CacheWork(account, mailbox, "Inbox", account.ConnectionKey(), null, Arrivals: queued?.Value.Arrivals));
         }
         ResumeBackgroundCache();
     }
 
-    private async Task ProcessCacheQueueAsync(LocalDatabase database)
+    private async Task ProcessCacheQueueAsync(LocalDatabase database, CacheWork? readyInbox)
     {
         processingCache = true;
         try
         {
             // Let startup and the first interactive preview finish before downloading more mail.
-            await Task.Delay(750, mailboxLifetime.Token);
-            while (cacheQueue.First is not null && !IsDisposed && folderLoad is null && !preparingMailReminders && !recoveringFromSleep && !updatingMessageFolders)
+            if (cacheQueue.First?.Value is not { Folder: "Inbox" } && cacheQueue.First?.Value.Arrivals is null)
+                await Task.Delay(750, mailboxLifetime.Token);
+            while (cacheQueue.First is not null && !IsDisposed && !preparingMailReminders && !recoveringFromSleep && !updatingMessageFolders)
             {
                 var node = cacheQueue.First!;
-                // Header lists should not wait for a folder's body-prefetch backlog.
-                for (var candidate = cacheQueue.First; candidate is not null; candidate = candidate.Next)
-                    if (candidate.Value.ListOnly) { node = candidate; break; }
+                if (folderLoad is not null && !ReferenceEquals(node.Value, readyInbox))
+                    break;
+                if (folderLoad is null)
+                {
+                    for (var candidate = cacheQueue.First; candidate is not null; candidate = candidate.Next)
+                        if (candidate.Value.Arrivals is { Count: > 0 }) { node = candidate; break; }
+                    // Header lists should not wait for a folder's body-prefetch backlog.
+                    for (var candidate = cacheQueue.First; candidate is not null; candidate = candidate.Next)
+                        if (candidate.Value.ListOnly) { node = candidate; break; }
+                }
+                readyInbox = null;
                 var work = node.Value;
                 cacheQueue.Remove(node);
                 if (!accounts.Contains(work.Account) || !ReferenceEquals(work.Account.Mailbox, work.Mailbox))
@@ -133,10 +151,13 @@ public partial class MailForm
                 activeCacheCancellation = cancellation;
                 try
                 {
-                    var flags = flagUpdates.Where(pair => ReferenceEquals(pair.Key.Mailbox, work.Mailbox))
-                        .Select(pair => pair.Value.Save).ToArray();
-                    try { await Task.WhenAll(flags).WaitAsync(cancellation.Token); }
-                    catch (Exception) when (!cancellation.IsCancellationRequested) { }
+                    if (work.Summaries is null)
+                    {
+                        var flags = flagUpdates.Where(pair => ReferenceEquals(pair.Key.Mailbox, work.Mailbox))
+                            .Select(pair => pair.Value.Save).ToArray();
+                        try { await Task.WhenAll(flags).WaitAsync(cancellation.Token); }
+                        catch (Exception) when (!cancellation.IsCancellationRequested) { }
+                    }
                     cancellation.Token.ThrowIfCancellationRequested();
                     var summaries = await Task.Run(() => CacheFolderAsync(database, work, cancellation.Token), cancellation.Token);
                     if (work.ListOnly)
@@ -145,6 +166,8 @@ public partial class MailForm
                         var bodyWork = FindQueuedCacheWork(work.Mailbox, work.Folder);
                         if (bodyWork is not null)
                             bodyWork.Value = bodyWork.Value with { Summaries = summaries };
+                        else if (work.Folder == "Inbox")
+                            cacheQueue.AddFirst(work with { ListOnly = false, Summaries = summaries });
                     }
                 }
                 catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { }
@@ -193,22 +216,36 @@ public partial class MailForm
             recent.SelectMany(mail => new[] { mail.FromAddress, mail.ToAddresses, mail.CcAddresses, mail.ReplyToAddress }),
             source: "Email header (unverified)");
 
-        var missing = recent
-            .Where(mail => !cachedBodies.Contains(mail.Id))
-            .Select(mail => mail.Id).ToArray();
+        var missing = PrioritizePreviews(recent, cachedBodies, work.Arrivals, work.Folder == "Inbox");
         var dates = recent.ToDictionary(mail => mail.Id, mail => mail.Date);
 
+        var batch = new List<(Guid Id, MailContent Content)>(8);
+        void Flush()
+        {
+            if (batch.Count == 0) return;
+            database.SaveMessageBodies(account, work.Folder, work.ConnectionKey, batch,
+                onlyIfMissing: true, completePreview: true, messageDates: dates);
+            batch.Clear();
+        }
+        int immediate = work.Folder == "Inbox" ? 6 : 0;
         await foreach (var body in work.Mailbox.PrefetchContentsAsync(missing, token))
         {
             token.ThrowIfCancellationRequested();
-            // Persist each complete preview immediately, including embedded images and attachment metadata.
-            database.SaveMessageBodies(account, work.Folder, work.ConnectionKey, [body],
-                onlyIfMissing: true, completePreview: true,
-                // Filling an older backlog must not evict the newly arrived mail downloaded first.
-                cachePriority: new DateTimeOffset(dates[body.Id].ToUniversalTime()));
+            batch.Add(body);
+            if (immediate-- > 0 || work.Arrivals?.Contains(body.Id) == true || batch.Count == 8 ||
+                body.Content.InlineImages is { Count: > 0 } || body.Content.Body.Length + (body.Content.Html?.Length ?? 0) > 256 * 1024)
+                Flush();
         }
+        Flush();
         return summaries;
     }
+
+    internal static Guid[] PrioritizePreviews(IReadOnlyList<MailSummary> newestFirst, IReadOnlySet<Guid> cached,
+        IReadOnlySet<Guid>? arrivals, bool inbox) =>
+        newestFirst.Where(mail => !cached.Contains(mail.Id))
+            .OrderByDescending(mail => arrivals?.Contains(mail.Id) == true)
+            .ThenByDescending(mail => inbox && !mail.Read)
+            .Select(mail => mail.Id).ToArray();
 
     private void CancelBackgroundCache(MailAccount account)
     {

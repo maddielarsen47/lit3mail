@@ -81,7 +81,7 @@ internal sealed partial class ServerMailbox
         var matches = await sent.SearchAsync(MailKit.Search.SearchQuery.HeaderContains("Message-ID", "<" + messageId + ">"), token);
         if (matches.Count == 0) return null;
         var request = new FetchRequest(MessageSummaryItems.UniqueId | MessageSummaryItems.Envelope |
-            MessageSummaryItems.Flags | MessageSummaryItems.InternalDate | MessageSummaryItems.BodyStructure, MessageProtocolDetails.HeaderNames);
+            MessageSummaryItems.Flags | MessageSummaryItems.InternalDate | MessageSummaryItems.BodyStructure | MessageSummaryItems.Size, MessageProtocolDetails.HeaderNames);
         var summaries = await sent.FetchAsync(matches, request, token);
         var exact = summaries.LastOrDefault(summary => string.Equals(summary.Envelope?.MessageId, messageId, StringComparison.Ordinal));
         return exact is null ? null : new SentMailResult(ConvertSummaries(sent, "Sent", new[] { exact }, 1).Single(),

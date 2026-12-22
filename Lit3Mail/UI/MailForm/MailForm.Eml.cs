@@ -60,11 +60,25 @@ public partial class MailForm
                 using var source = new MemoryStream(original, writable: false);
                 using var message = await MimeMessage.LoadAsync(source, token);
                 var content = await ServerMailbox.ReadMessageContentAsync(message, token);
-                var summary = new MailSummary(Guid.NewGuid(), "", true, false, message.Attachments.Any(),
+                // Keep the original snapshot for export and lazily decode files, even if the EML is moved.
+                var files = ServerMailbox.FileAttachments(message).Select((part, index) =>
+                    new MailAttachmentInfo(index.ToString(), part.ContentDisposition?.FileName ?? part.ContentType.Name ??
+                        (part is MessagePart ? "message.eml" : "attachment"), part.ContentType.MimeType)
+                    {
+                        CopyLocal = (output, ct) => Task.Run(async () =>
+                        {
+                            using var input = new MemoryStream(original, writable: false);
+                            using var copy = await MimeMessage.LoadAsync(input, persistent: true, cancellationToken: ct);
+                            await ServerMailbox.WriteAttachmentDataAsync(ServerMailbox.FileAttachments(copy).ElementAt(index), output, ct);
+                        }, ct)
+                    }).ToArray();
+                content = content with { AttachmentList = files };
+                var summary = new MailSummary(Guid.NewGuid(), "", true, false, files.Length > 0,
                     message.Subject ?? "(No subject)", "", message.Date.LocalDateTime,
                     message.From.ToString(), message.To.ToString(), message.Cc.ToString(), message.ReplyTo.ToString(),
                     Contacts: MailContact.FromHeaders(message.From, message.To, message.Cc, message.Bcc, message.ReplyTo, message.Headers),
-                    Protocols: MessageProtocolDetails.FromHeaders(message.Headers) with { DeliveryReport = MailProtocols.DescribeReport(message) });
+                    Protocols: MessageProtocolDetails.FromHeaders(message.Headers) with { DeliveryReport = MailProtocols.DescribeReport(message) },
+                    SmimeSigned: SmimeVerification.FindSignedBody(message.Body) is not null);
                 return (Summary: summary, Content: content, Original: original);
             }, token);
             if (IsDisposed || token.IsCancellationRequested)

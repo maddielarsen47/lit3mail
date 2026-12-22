@@ -3,6 +3,60 @@ using Lit3Mail;
 
 internal static partial class Program
 {
+    private static byte[] WinmailSample(string? name = null, bool inline = false, bool outlook = false,
+        bool includeReport = false)
+    {
+        using var stream = new MemoryStream();
+        using var writer = new BinaryWriter(stream);
+        void Attribute(byte level, int tag, byte[] value)
+        {
+            writer.Write(level);
+            writer.Write(tag);
+            writer.Write(value.Length);
+            writer.Write(value);
+            writer.Write((ushort)value.Sum(b => (int)b));
+        }
+        writer.Write(0x223e9f78);
+        writer.Write((ushort)1);
+        Attribute(1, 0x89006, [0, 0, 1, 0]);
+        Attribute(1, 0x69007, [0xe4, 4, 0, 0, 0, 0, 0, 0]);
+        const string cid = "12345678-1234-4321-1234-123456789012";
+        byte[] Property(int tag, byte[] value)
+        {
+            using var bytes = new MemoryStream();
+            using var field = new BinaryWriter(bytes);
+            field.Write(tag);
+            field.Write(1);
+            field.Write(value.Length);
+            field.Write(value);
+            while (bytes.Length % 4 != 0) field.Write((byte)0);
+            return bytes.ToArray();
+        }
+        if (outlook)
+            Attribute(1, 0x69003, [1,0,0,0, .. Property(0x10130102,
+                System.Text.Encoding.UTF8.GetBytes($"<html><body>Regards<img src=\"cid:{cid}\"></body></html>"))]);
+        if (name is not null)
+        {
+            Attribute(2, 0x69002, [1, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0]);
+            Attribute(2, 0x18010, System.Text.Encoding.ASCII.GetBytes(name + "\0"));
+            Attribute(2, 0x6800f, [42, 43]);
+            if (outlook)
+                Attribute(2, 0x69005, [3,0,0,0,
+                    .. Property(0x3712001f, System.Text.Encoding.Unicode.GetBytes(cid + "\0")),
+                    .. Property(0x3707001f, System.Text.Encoding.Unicode.GetBytes(name + "\0")),
+                    .. Property(0x370e001f, System.Text.Encoding.Unicode.GetBytes("image/png\0"))]);
+            else if (inline)
+                Attribute(2, 0x69005, [1,0,0,0, 30,0,18,55, 1,0,0,0, 4,0,0,0, 97,64,98,0]);
+        }
+        if (includeReport)
+        {
+            Attribute(2, 0x69002, [1, 0, 255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0]);
+            Attribute(2, 0x18010, "report.html\0"u8.ToArray());
+            Attribute(2, 0x6800f, "<p>Report</p>"u8.ToArray());
+        }
+        return stream.ToArray();
+    }
+
     private static void CheckReplyWindows(string folder)
     {
         Directory.CreateDirectory(folder);
@@ -33,6 +87,39 @@ internal static partial class Program
                     await (Task)open.Invoke(form, [true, false, entry, mail, new MailContent("Original " + name), false])!;
                 }
                 var editors = ((IEnumerable<MailForm>)Field(form, "replyEditors")).ToArray();
+                var source = new SlowCountsMailbox { AttachmentData = new(TaskCreationOptions.RunContinuationsAsynchronously) };
+                MailAttachmentInfo[] wrapper = [new("2", "WINMAIL.DAT", "application/octet-stream")];
+                var include = typeof(MailForm).GetMethod("IncludeOriginalAttachmentsAsync", Instance)!;
+                var loading = (Task)include.Invoke(editors[0], [source, Guid.NewGuid(), wrapper, true])!;
+                Check(!loading.IsCompleted && ((Control)Field(editors[0], "composeBody")).Enabled &&
+                    !((Control)Field(editors[0], "saveDraft")).Enabled && !((Control)Field(editors[0], "attachFiles")).Enabled,
+                    "Editor stays enabled while attachments load");
+                source.AttachmentData.SetResult(WinmailSample());
+                await loading;
+                Check(((Control)Field(editors[0], "saveDraft")).Enabled &&
+                    ((Control)Field(editors[0], "composeStatus")).Text == "" &&
+                    ((List<MailFileAttachment>)Field(editors[0], "composeFiles")).Count == 0,
+                    "Formatting-only TNEF is skipped without prompting");
+                async Task<IReadOnlyList<MailAttachmentInfo>> Resolve(byte[] data)
+                {
+                    source.AttachmentData = new();
+                    source.AttachmentData.SetResult(data);
+                    return await TnefAttachments.ResolveAsync(source, Guid.NewGuid(), wrapper, default);
+                }
+                var extracted = (await Resolve(WinmailSample("report.txt"))).Single();
+                Check(extracted.FileName == "report.txt" && extracted.ExtractedBytes is [42, 43], "TNEF file is preserved");
+                Check((await Resolve(WinmailSample("logo.png", true))).Count == 0, "Inline TNEF image is skipped");
+                Check((await Resolve(WinmailSample("image.png", outlook: true))).Count == 0, "Outlook signature with GUID content ID is skipped");
+                var report = (await Resolve(WinmailSample("image.png", outlook: true, includeReport: true))).Single();
+                Check(report.FileName == "report.html" && report.ExtractedBytes.AsSpan().SequenceEqual("<p>Report</p>"u8),
+                    "Named HTML attachment survives alongside an Outlook HTML body and signature");
+                Check((await Resolve(WinmailSample("photo.png"))).Single().FileName == "photo.png",
+                    "Standalone TNEF image stays available");
+                Check((await Resolve([1, 2, 3])).Single() == wrapper[0], "Invalid TNEF remains downloadable");
+                await (Task)include.Invoke(editors[0], [source, Guid.NewGuid(), new[] { extracted }, false])!;
+                var forwarded = (List<MailFileAttachment>)Field(editors[0], "composeFiles");
+                Check(forwarded.Single().Bytes is [42, 43], "Forward uses the extracted bytes instead of the wrapper");
+                forwarded.Clear();
                 Check(editors.Length == 2 && editors.All(editor => ((Form)Field(editor, "composeWindow")).Visible),
                     "Two replies open in separate visible windows");
                 Check(editors.All(editor => ((Control)Field(editor, "composeBcc")).Text == ""),

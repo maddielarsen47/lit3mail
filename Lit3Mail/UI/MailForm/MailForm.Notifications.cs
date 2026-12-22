@@ -416,7 +416,7 @@ public partial class MailForm
             {
                 cursor.Positions = positions;
                 foreach (var arrival in arrivals)
-                    QueueArrivalCache(account, arrival.Folder);
+                    QueueArrivalCache(account, arrival.Folder, arrival.MessageIds);
                 return arrivals.Select(arrival => new NotificationCheck(account, cursor, arrival.Folder, arrival.Count, arrival.Preview, arrival.HasUnread, arrival.MessageIds)).ToArray();
             }
         }

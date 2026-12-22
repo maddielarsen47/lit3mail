@@ -193,6 +193,11 @@ internal static partial class Program
                 Task.Run(CheckAccountConcurrency).GetAwaiter().GetResult();
                 return 0;
             }
+            if (args is ["--settings-check"])
+            {
+                CheckPasswordControls(Path.Combine(root, "settings"));
+                return 0;
+            }
             if (args is ["--dialog-check"])
             {
                 CheckDialogStyling();
@@ -200,7 +205,7 @@ internal static partial class Program
             }
             if (args is ["--preview-recovery-check"])
             {
-                CheckPreviewRecovery();
+                CheckPreviewRecovery(root);
                 return 0;
             }
             if (args is ["--forward-check"])
@@ -301,8 +306,13 @@ internal static partial class Program
             using var confirmation = new Form();
             var buttons = new FlowLayoutPanel();
             buttons.Controls.AddRange([new Button { Text = "Yes" }, new Button { Text = "No" }, new Button { Text = "Cancel" }]);
+            var dropdown = new ComboBox { Text = "Editable" };
+            buttons.Controls.Add(dropdown);
             confirmation.Controls.Add(buttons);
             ThemedPopup.ApplyTo(confirmation);
+            Check(dropdown.FlatStyle == FlatStyle.Flat && dropdown.BackColor == buttons.Controls[0].BackColor &&
+                dropdown.ForeColor == buttons.Controls[0].ForeColor && dropdown.DropDownStyle == ComboBoxStyle.DropDown &&
+                dropdown.Text == "Editable", "Nested dialog dropdowns inherit the theme and retain editable text");
             Check(buttons.Controls.OfType<Button>().All(button => button.FlatStyle == FlatStyle.Flat && !button.UseVisualStyleBackColor),
                 "All confirmation choices receive matching app button styling in light theme");
         }
@@ -725,11 +735,19 @@ internal static partial class Program
     {
         Directory.CreateDirectory(folder);
         using var store = new LocalDatabase(Path.Combine(folder, "shutdown.db"));
-        using var form = new MailForm(store);
+        using var form = new MailForm(store) { Opacity = 0 };
+        form.Show();
+        Application.DoEvents();
+        Control Field(string name) => (Control)typeof(MailForm).GetField(name, Instance)!.GetValue(form)!;
+        ((Button)Field("backToMail")).PerformClick();
+        Check(Field("mailLayout").Visible && !Field("settingsPage").Visible, "Back returns from Settings to mail");
+        ((Button)Field("settings")).PerformClick();
+        Check(Field("settingsPage").Visible, "Settings is visible before closing the window");
         nint handle = form.Handle;
         var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         typeof(MailForm).GetField("responseFlagCompletion", Instance)!.SetValue(form, pending.Task);
-        var shutdown = (Task)typeof(MailForm).GetMethod("FinishBackgroundShutdownAsync", Instance)!.Invoke(form, null)!;
+        form.Close();
+        var shutdown = (Task)typeof(MailForm).GetField("backgroundShutdownCompletion", Instance)!.GetValue(form)!;
         var watch = Stopwatch.StartNew();
         while (!(bool)typeof(MailForm).GetProperty("HasPendingShutdownWork", Instance)!.GetValue(form)! &&
             watch.Elapsed < TimeSpan.FromSeconds(1)) Application.DoEvents();
@@ -981,6 +999,15 @@ internal static partial class Program
         Check(store.GetCachedMessageBodies(account, "Sent", "search").SetEquals([exact.Id]) &&
             store.LoadMessageBody(account, "Sent", "search", exact.Id) is { Body: "Opened", AttachmentList.Count: 0 },
             "Complete plain text previews survive a late background save and partial bodies remain eligible");
+        Sql(Path.Combine(folder, "search.db"), "UPDATE message_body_cache SET inline_images = NULL");
+        Check(store.GetCachedMessageBodies(account, "Sent", "search").SetEquals([exact.Id]) &&
+            store.LoadMessageBody(account, "Sent", "search", exact.Id) is { InlineImages: null, Body: "Opened" },
+            "Evicted previews skip background downloads while remaining refreshable on demand");
+        store.SaveMessageBody(account, "Sent", "search", exact.Id, opened, completePreview: true);
+        store.RememberUnpackedFiles(account, "Sent", "search", exact.Id);
+        Check(store.UnpackedFiles(account, "Sent", "search").SequenceEqual([exact.Id]) &&
+            !store.UnpackedFiles(account, "Sent", "other").Any() && !store.UnpackedFiles(other.Id, "Sent", "search").Any(),
+            "Resolved paperclips persist for the matching account, folder and connection");
         var ids = store.SearchFolderCache(account, "Sent", "search",
             "from:alex@example.com to:sam@example.com subject:\"Project update\" after:2026-11-01 before:2026-12-01", CancellationToken.None);
         Check(ids.Select(mail => mail.Id).SequenceEqual([exact.Id]), "Combined sender, recipient, exact subject and dates match only qualifying cached emails");
@@ -1423,7 +1450,12 @@ internal static partial class Program
             ListHandler?.Invoke(query, token) ?? Task.FromResult<IReadOnlyList<MailSummary>>([]);
         public Task<MailContent> LoadContentAsync(Guid id, CancellationToken token) => throw new NotSupportedException();
         public Task<IReadOnlyList<MailAttachmentInfo>> GetAttachmentsAsync(Guid id, CancellationToken token) => throw new NotSupportedException();
-        public Task DownloadAttachmentAsync(Guid id, string partId, Stream output, CancellationToken token) => throw new NotSupportedException();
+        public TaskCompletionSource<byte[]>? AttachmentData;
+        public async Task DownloadAttachmentAsync(Guid id, string partId, Stream output, CancellationToken token)
+        {
+            if (AttachmentData is null) throw new NotSupportedException();
+            await output.WriteAsync(await AttachmentData.Task.WaitAsync(token), token);
+        }
         public Func<string, Guid, bool?, bool?, CancellationToken, Task>? FlagUpdateHandler { get; init; }
         public Task UpdateFlagsAsync(string folder, Guid id, bool? read, bool? star, CancellationToken token) =>
             FlagUpdateHandler?.Invoke(folder, id, read, star, token) ?? throw new NotSupportedException();
@@ -1479,8 +1511,9 @@ internal static partial class Program
     {
         Directory.CreateDirectory(folder);
         string path = Path.Combine(folder, "example.eml");
-        File.WriteAllText(path, "From: Sender Name <sender@example.test>\r\nOrganization: Sender Company\r\nTo: reader@example.test\r\nSubject: Standalone file\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" +
-            "<html><body><p>Top of message</p><div style='height:4000px'>Long message</div><a href='https://example.test/footer'>Footer link</a></body></html>");
+        File.WriteAllText(path, "From: Sender Name <sender@example.test>\r\nOrganization: Sender Company\r\nTo: reader@example.test\r\nSubject: Standalone file\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=test\r\n\r\n--test\r\nContent-Type: text/html; charset=utf-8\r\n\r\n" +
+            "<html><body><p>Top of message</p><div style='height:4000px'>Long message</div><a href='https://example.test/footer'>Footer link</a></body></html>" +
+            "\r\n--test\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=sample.txt\r\nContent-Transfer-Encoding: base64\r\n\r\nQUJD\r\n--test--\r\n");
         using var store = new LocalDatabase(Path.Combine(folder, "eml.db"));
         using var form = new MailForm(store);
         _ = form.Handle;
@@ -1525,6 +1558,17 @@ internal static partial class Program
         while ((plainBody.Visible || !html.Visible || html.CoreWebView2 is null) && watch.Elapsed < TimeSpan.FromSeconds(20))
             Application.DoEvents();
         Check(html.Visible && html.CoreWebView2 is not null, "The pop-out HTML message finishes loading");
+        File.Move(path, path + ".moved");
+        var picker = (ComboBox)windows[0].GetType().GetField("attachments", Instance)!.GetValue(windows[0])!;
+        watch.Restart();
+        while (picker.Items.Count == 0 && watch.Elapsed < TimeSpan.FromSeconds(5)) Application.DoEvents();
+        var file = (MailAttachmentInfo)picker.SelectedItem!;
+        using var output = new MemoryStream();
+        file.CopyToAsync(null, Guid.Empty, output, default).GetAwaiter().GetResult();
+        Check(file.FileName == "sample.txt" && Encoding.ASCII.GetString(output.ToArray()) == "ABC" &&
+            new[] { "save", "open", "saveAll" }.All(name =>
+                windows[0].GetType().GetField(name, Instance)!.GetValue(windows[0]) is Button { Enabled: true, Visible: true }),
+            "Standalone EML attachments remain available without a mailbox after moving the original");
         var browserExited = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         html.CoreWebView2!.Environment.BrowserProcessExited += (_, _) => browserExited.TrySetResult();
         var position = html.CoreWebView2!.ExecuteScriptAsync("JSON.stringify({y:scrollY, tag:document.activeElement?.tagName, height:document.documentElement.scrollHeight, viewport:innerHeight})");
@@ -1960,10 +2004,11 @@ internal static partial class Program
             Sql(path, "ALTER TABLE known_addresses DROP COLUMN name");
             Sql(path, "ALTER TABLE known_addresses DROP COLUMN company");
             Sql(path, "ALTER TABLE accounts DROP COLUMN sender_name");
+            Sql(path, "DROP TABLE unpacked_files");
             Sql(path, "PRAGMA user_version=20");
             SqliteConnection.ClearAllPools();
             database.LoadAccounts();
-            Check(Sql(path, "PRAGMA user_version") == 25, "older database upgrades automatically");
+            Check(Sql(path, "PRAGMA user_version") == 26, "older database upgrades automatically");
             CheckLeaseProbe(path, expected: 10);
             File.WriteAllText(path + ".bak", "existing backup");
             File.WriteAllText(path + ".bak.1", "another backup");
@@ -1975,7 +2020,7 @@ internal static partial class Program
             // The lease must remain held even when the original database no longer exists.
             CheckLeaseProbe(path, expected: 10);
             database.LoadAccounts();
-            Check(Sql(path, "PRAGMA user_version") == 25, "fresh database opens while the recovery lease remains held");
+            Check(Sql(path, "PRAGMA user_version") == 26, "fresh database opens while the recovery lease remains held");
         }
         CheckLeaseProbe(path, expected: 0);
 
@@ -2010,11 +2055,81 @@ internal static partial class Program
 
     private static void CheckPasswordControls(string folder)
     {
+        foreach (bool expanded in new[] { true, false })
+        foreach (float points in new[] { 10f, 11f, 15f })
+        {
+            using var font = new Font("Segoe UI", points, FontStyle.Bold);
+            using var heading = new SettingsSectionHeading("Updates & support", expanded)
+            {
+                Font = font, Padding = new Padding(24, 2, 0, 3), Width = 420,
+                BackColor = Color.White, ForeColor = Color.Black, DividerColor = Color.White
+            };
+            heading.FlatAppearance.CheckedBackColor = Color.White;
+            int InkRows(int height, bool referenceText = false)
+            {
+                heading.Height = height;
+                using var bitmap = new Bitmap(heading.Width, height);
+                if (referenceText)
+                {
+                    using var graphics = Graphics.FromImage(bitmap);
+                    graphics.Clear(Color.White);
+                    TextRenderer.DrawText(graphics, heading.Text, font, heading.ClientRectangle, Color.Black,
+                        TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
+                }
+                else heading.DrawToBitmap(bitmap, heading.ClientRectangle);
+                return Enumerable.Range(0, height).Count(y =>
+                    Enumerable.Range(30, bitmap.Width - 35).Any(x => bitmap.GetPixel(x, y).GetBrightness() < 0.5f));
+            }
+            int preferred = heading.GetPreferredSize(new Size(heading.Width, 0)).Height;
+            int actual = InkRows(preferred), reference = InkRows(preferred + 20, true);
+            Check(actual > 0 && actual == reference,
+                $"Settings heading retains all text rows at {points}pt (expanded={expanded}, {actual}/{reference} rows)");
+        }
         Directory.CreateDirectory(folder);
         using var database = new LocalDatabase(Path.Combine(folder, "lit3mail.db"));
+        database.LoadAccounts();
         using var form = new MailForm(database);
         var accountType = typeof(MailForm).GetNestedType("MailAccount", BindingFlags.NonPublic)!;
         var addTab = typeof(MailForm).GetMethod("AddAccountTab", Instance)!;
+        var fresh = Activator.CreateInstance(accountType, Instance, null, ["New account", "", null], null)!;
+        addTab.Invoke(form, [fresh]);
+        var accountPages = (Control)typeof(MailForm).GetField("accountPages", Instance)!.GetValue(form)!;
+        using (var generalHost = new Form { Font = form.Font, ClientSize = new Size(830, 720), Opacity = 0 })
+        {
+            var general = accountPages.Controls[0];
+            generalHost.Controls.Add(general);
+            general.Show();
+            generalHost.Show();
+            Application.DoEvents();
+            using var image = new Bitmap(general.Width, general.Height);
+            general.DrawToBitmap(image, general.ClientRectangle);
+            image.Save(Path.Combine(AppContext.BaseDirectory, "settings-general.png"));
+            var link = Descendants(general).OfType<LinkLabel>().Single();
+            var update = (Button)typeof(MailForm).GetField("checkForUpdates", Instance)!.GetValue(form)!;
+            var edge = general.PointToClient(update.PointToScreen(Point.Empty)).X;
+            var top = general.PointToClient(link.PointToScreen(Point.Empty)).Y;
+            Check(Enumerable.Range(edge, 2).Any(x => Enumerable.Range(top, link.Height).Any(y =>
+                Math.Abs(image.GetPixel(x, y).GetBrightness() - link.BackColor.GetBrightness()) > 0.35f)),
+                "Repository link begins at the update button's left edge");
+            accountPages.Controls.Add(general);
+            accountPages.Controls.SetChildIndex(general, 0);
+        }
+        var setup = Descendants(accountPages.Controls[accountPages.Controls.Count - 1]).ToArray();
+        Check(setup.OfType<SettingsSectionHeading>().Count(section => section.Checked &&
+            section.AccessibleName is "Incoming mail · IMAP" or "Outgoing mail · SMTP") == 2,
+            "Initial setup shows both server sections");
+        using (var setupHost = new Form { ClientSize = new Size(830, 680), Opacity = 0 })
+        {
+            var page = accountPages.Controls[accountPages.Controls.Count - 1];
+            setupHost.Controls.Add(page);
+            page.Show();
+            setupHost.Show();
+            var identity = setup.OfType<SettingsSectionHeading>().Single(section => section.AccessibleName == "Account identity");
+            identity.Checked = false;
+            setup.OfType<Button>().Single(button => button.Text == "Connect to mail servers").PerformClick();
+            Check(identity.Checked && setup.OfType<TextBox>().Single(input => input.AccessibleName == "Email Address").Visible,
+                "A missing email address reveals the collapsed identity fields");
+        }
         foreach (var signIn in new[] { new SavedSignIn("test", "incoming", "outgoing"), new SavedSignIn("test", "same", "same") })
         {
             var account = Activator.CreateInstance(accountType, Instance, null, ["Test", "test@example.com", null], null)!;
@@ -2024,11 +2139,65 @@ internal static partial class Program
             addTab.Invoke(form, [account]);
             var pages = (Control)typeof(MailForm).GetField("accountPages", Instance)!.GetValue(form)!;
             var controls = Descendants(pages.Controls[pages.Controls.Count - 1]).ToArray();
+            var modes = controls.OfType<ComboBox>().Where(box => box.Items.Contains("STARTTLS (required)")).ToArray();
+            Check(modes.Length == 2 && modes.All(box => box.SelectedIndex == 0 &&
+                box.DropDownStyle == ComboBoxStyle.DropDownList), "IMAP and SMTP both default to implicit TLS");
+            var theme = (ComboBox)typeof(MailForm).GetField("theme", Instance)!.GetValue(form)!;
+            foreach (int index in new[] { 1, 2 })
+            {
+                theme.SelectedIndex = index;
+                var retry = (Button)typeof(MailForm).GetField("retryPreviewAttachments", Instance)!.GetValue(form)!;
+                Check(retry.FlatStyle == FlatStyle.Flat && retry.BackColor == theme.BackColor &&
+                    retry.ForeColor == theme.ForeColor, $"Hidden attachment buttons match the {theme.Text} theme");
+                Check(modes.All(box => box.FlatStyle == theme.FlatStyle && box.BackColor == theme.BackColor &&
+                    box.ForeColor == theme.ForeColor && box.SelectedIndex == 0),
+                    $"Both security dropdowns match the Settings theme picker in {theme.Text} mode");
+            }
             var same = controls.OfType<CheckBox>().Single(control => control.Text == "Same as IMAP Password");
             var smtp = controls.OfType<TextBox>().Single(control => control.AccessibleName == "SMTP Password");
             Check(same.Checked == signIn.UsesSamePassword && smtp.Enabled != same.Checked,
                 signIn.UsesSamePassword ? "shared saved passwords initialize the account controls correctly"
                     : "separate saved SMTP password stays separate when reconnect controls are created");
+            var sections = controls.OfType<SettingsSectionHeading>().ToArray();
+            var incoming = sections.Single(section => section.AccessibleName == "Incoming mail · IMAP");
+            var outgoing = sections.Single(section => section.AccessibleName == "Outgoing mail · SMTP");
+            Check(!incoming.Checked && !outgoing.Checked && sections.Single(section => section.AccessibleName == "Connection").Checked,
+                "Connected accounts keep status visible and server details collapsed");
+            if (!signIn.UsesSamePassword) continue;
+            using var host = new Form { Font = form.Font, ClientSize = new Size(830, 680), Opacity = 0 };
+            var page = pages.Controls[pages.Controls.Count - 1];
+            host.Controls.Add(page);
+            page.Show();
+            host.Show();
+            Application.DoEvents();
+            var fields = page.Controls.OfType<TableLayoutPanel>().Single();
+            Check(sections.All(section => section.ClientSize.Height >= section.Font.Height + section.Padding.Vertical +
+                section.LogicalToDeviceUnits(10)), "Settings layout leaves room for descenders above each divider");
+            int compact = fields.Height;
+            using (var bitmap = new Bitmap(host.ClientSize.Width, host.ClientSize.Height))
+            {
+                page.DrawToBitmap(bitmap, page.ClientRectangle);
+                bitmap.Save(Path.Combine(AppContext.BaseDirectory, "settings-account.png"));
+                var title = sections.Single(section => section.AccessibleName == "Account identity");
+                var label = fields.Controls.OfType<Label>().Single(item => item.Text.StartsWith("Account Name", StringComparison.Ordinal));
+                int FirstLetter(Control control)
+                {
+                    var start = page.PointToClient(control.PointToScreen(Point.Empty));
+                    return Enumerable.Range(start.X + control.Padding.Left, control.Width - control.Padding.Left)
+                        .First(x => Enumerable.Range(start.Y, control.Height - 2).Any(y =>
+                            Math.Abs(bitmap.GetPixel(x, y).GetBrightness() - control.BackColor.GetBrightness()) > 0.35f));
+                }
+                Check(Math.Abs(FirstLetter(title) - FirstLetter(label)) <= 1,
+                    "Settings captions line up with the title after the arrow at the app font size");
+            }
+            outgoing.Checked = true;
+            Application.DoEvents();
+            Check(smtp.Visible && fields.Height > compact && !incoming.Checked,
+                "Expanding one section reveals only its own fields");
+            outgoing.Checked = false;
+            Application.DoEvents();
+            Check(!smtp.Visible && fields.Height == compact && same.Checked && !smtp.Enabled,
+                "Collapsing server details recovers space and preserves the password link");
         }
     }
 

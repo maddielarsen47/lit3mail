@@ -1,5 +1,6 @@
 .gitconfig
 .vs/
+agents.md
 bin/
 obj/
 Lit3Mail/bin/

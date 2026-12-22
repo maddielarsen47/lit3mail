@@ -11,6 +11,7 @@ public partial class MailForm
     private sealed class MailAccount(string name, string email, IMailbox? mailbox)
     {
         public Guid Id { get; init; } = Guid.NewGuid();
+        public BoundedCache<Guid, bool> ResolvedPaperclips { get; set; } = new(4096);
         public string Name { get; set; } = name;
         public string ProfileName { get; set; } = name;
         public bool ProfileUsesAccountName { get; set; } = true;
@@ -417,27 +418,32 @@ public partial class MailForm
         return (page, tab, fields);
     }
 
-    private static void AddSettingsSection(TableLayoutPanel fields, string title)
+    private static SettingsSectionHeading AddSettingsSection(TableLayoutPanel fields, string title, bool expanded = true)
     {
         int row = fields.RowCount++;
         fields.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        var headingFont = new Font(fields.Font.FontFamily, fields.Font.Size + 2, FontStyle.Bold);
-        var heading = new SettingsSectionHeading
+        var headingFont = new Font(fields.Font.FontFamily, fields.Font.Size + 1, FontStyle.Bold);
+        var heading = new SettingsSectionHeading(title, expanded)
         {
-            Text = title, AutoSize = true, Dock = DockStyle.Top, Font = headingFont,
-            Margin = new Padding(0, row == 0 ? 0 : 22, 0, 12), Padding = new Padding(0, 0, 0, 10)
+            AutoSize = true, Dock = DockStyle.Fill, Font = headingFont,
+            Margin = new Padding(0, row == 0 ? 0 : 5, 0, 5), Padding = new Padding(fields.LogicalToDeviceUnits(24), 2, 0, 3)
         };
         heading.Disposed += (_, _) => headingFont.Dispose();
         fields.Controls.Add(heading, 0, row);
         fields.SetColumnSpan(heading, 2);
+        return heading;
     }
 
     private static void AddSettingsRow(TableLayoutPanel fields, string label, Control field)
     {
         int row = fields.RowCount++;
         fields.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-        fields.Controls.Add(new Label { Text = label, AutoSize = true, Margin = new Padding(0, 7, 8, 0) }, 0, row);
-        field.Margin = new Padding(0, 2, 0, 8);
+        var section = fields.Controls.OfType<SettingsSectionHeading>().Last();
+        var caption = new Label { Text = label, AutoSize = true, Margin = new Padding(section.CaptionIndent, 6, 8, 0) };
+        section.Include(caption);
+        section.Include(field);
+        fields.Controls.Add(caption, 0, row);
+        field.Margin = new Padding(0, 2, 0, 4);
         fields.Controls.Add(field, 1, row);
     }
 
@@ -596,7 +602,7 @@ public partial class MailForm
 
     private void AddGeneralSettingsTab()
     {
-        var (_, tab, fields) = AddSettingsTab("General");
+        var (page, tab, fields) = AddSettingsTab("General");
         tab.CheckedChanged += (_, _) =>
         {
             if (tab.Checked)
@@ -607,10 +613,10 @@ public partial class MailForm
         };
         AddSettingsSection(fields, "Appearance");
         AddSettingsRow(fields, "App theme", theme);
-        AddSettingsSection(fields, "Windows integration");
+        AddSettingsSection(fields, "Windows integration", expanded: false);
         var installedApps = new Button { AutoSize = true };
         AddSettingsRow(fields, "Windows Installed apps", installedApps);
-        AddSettingsRow(fields, "", new Label
+        AddSettingsRow(fields, "", new SettingsTextLabel
         {
             AutoSize = true,
             Text = "Also makes Lit3Mail available for mailto links in Windows Default apps. Unregistering keeps files and saved mail."
@@ -659,14 +665,48 @@ public partial class MailForm
         if (database is { } store)
         {
             AddSettingsSection(fields, "Local data");
+            var dataFile = new SettingsTextLabel { AutoSize = true, UseMnemonic = false, Padding = new Padding(0, 5, 0, 0) };
+            AddSettingsRow(fields, "Current data file", dataFile);
+            void RefreshDataFile()
+            {
+                var file = store.DataFile;
+                try
+                {
+                    long bytes = file.Length;
+                    string size = bytes switch
+                    {
+                        < 1024 => $"{bytes:N0} B",
+                        < 1024 * 1024 => $"{bytes / 1024d:N1} KiB",
+                        < 1024 * 1024 * 1024 => $"{bytes / (1024d * 1024):N1} MiB",
+                        _ => $"{bytes / (1024d * 1024 * 1024):N1} GiB"
+                    };
+                    dataFile.Text = $"{file.Name} ({size})";
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    dataFile.Text = $"{file.Name} (size unavailable)";
+                }
+            }
+            page.VisibleChanged += (_, _) => { if (page.Visible) RefreshDataFile(); };
+            RefreshDataFile();
+
+            AddSettingsSection(fields, "Manage local data", expanded: store.PendingDataFolder is not null);
+            var clearData = new Button
+            {
+                Text = "Clear local data...",
+                AutoSize = true,
+                AccessibleName = "Clear all local data"
+            };
+            clearData.Click += (_, _) => ClearLocalData();
+            AddSettingsRow(fields, "Local data", clearData);
             var location = new TextBox { ReadOnly = true, AccessibleName = "Local data folder" };
-            AddSettingsRow(fields, "Local data folder", CreateTextField(location));
+            AddSettingsRow(fields, "Local data folder\n(shared by all accounts)", CreateTextField(location));
             var changeFolder = new Button { Text = "Choose folder...", AutoSize = true, Margin = new Padding(0, 0, 6, 0) };
             var resetFolder = new Button { Text = "Reset to default", AutoSize = true, Margin = new Padding(0, 0, 6, 0) };
             var folderActions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
             folderActions.Controls.AddRange([changeFolder, resetFolder]);
             AddSettingsRow(fields, "", folderActions);
-            var locationStatus = new Label { AutoSize = true };
+            var locationStatus = new SettingsTextLabel { AutoSize = true };
             AddSettingsRow(fields, "", locationStatus);
 
             void RefreshDataFolder()
@@ -676,14 +716,9 @@ public partial class MailForm
                 resetFolder.Enabled = !string.Equals(location.Text, LocalDatabase.DefaultFolder,
                     StringComparison.OrdinalIgnoreCase);
                 locationStatus.Text = pending is null
-                    ? "Shared by all accounts."
-                    : "Shared by all accounts. Changes apply the next time Lit3Mail opens.";
+                    ? ""
+                    : "Changes apply the next time Lit3Mail opens.";
             }
-
-            var clearData = new Button { Text = "Clear local data...", AutoSize = true,
-                AccessibleName = "Clear all local data" };
-            clearData.Click += (_, _) => ClearLocalData();
-            AddSettingsRow(fields, "Local data", clearData);
 
             RefreshDataFolder();
             changeFolder.Click += (_, _) =>
@@ -725,12 +760,12 @@ public partial class MailForm
         diagnostics.Click += (_, _) => ShowDiagnostics();
         AddSettingsRow(fields, "Support", diagnostics);
         string version = typeof(MailForm).Assembly.GetName().Version?.ToString(3) ?? Application.ProductVersion;
-        AddSettingsRow(fields, "App version", new Label { AutoSize = true, Text = version });
         AddSettingsRow(fields, "", checkForUpdates);
+        AddSettingsRow(fields, "App version", new SettingsTextLabel { AutoSize = true, Text = version, Padding = new Padding(0, 4, 0, 0) });
         checkForUpdates.Click += async (_, _) => await CheckForUpdateAsync();
 
         const string repositoryUrl = "https://github.com/maddielarsen47/lit3mail/";
-        var repository = new LinkLabel { AutoSize = true, Text = repositoryUrl };
+        var repository = new LinkLabel { AutoSize = true, Text = repositoryUrl, UseCompatibleTextRendering = false };
         repository.LinkClicked += (_, _) =>
         {
             try
@@ -742,7 +777,18 @@ public partial class MailForm
                 ThemedPopup.Show(this, "Could not open the link in your default browser.", "Lit3Mail");
             }
         };
-        AddSettingsRow(fields, "Repository", repository);
+        // Clip the native link's leading text padding while keeping its focus and click handling.
+        var linkHost = new Panel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink };
+        linkHost.Controls.Add(repository);
+        void AlignRepository()
+        {
+            repository.Location = new Point(-(int)Math.Ceiling(repository.Font.Height / 6d), 0);
+        }
+        repository.FontChanged += (_, _) => AlignRepository();
+        repository.DpiChangedAfterParent += (_, _) => AlignRepository();
+        AlignRepository();
+        AddSettingsRow(fields, "Repository", linkHost);
+        linkHost.Margin = new Padding(0, 6, 0, 4);
     }
 
     private void AddAccountTab(MailAccount account)
@@ -777,7 +823,7 @@ public partial class MailForm
 
         void AddRow(string label, Control field) => AddSettingsRow(fields, label, field);
 
-        void AddSection(string title) => AddSettingsSection(fields, title);
+        SettingsSectionHeading AddSection(string title, bool expanded = true) => AddSettingsSection(fields, title, expanded);
 
         TextBox AddText(string label, string value, Action<string> save, bool multiline = false, bool password = false)
         {
@@ -848,8 +894,8 @@ public partial class MailForm
             folders.Invalidate();
         }
 
-        AddSection("Account identity");
-        var accountName = AddText("Account Name", account.Name, value =>
+        var identity = AddSection("Account identity");
+        var accountName = AddText("Account Name\n(e.g. Jane Doe)", account.Name, value =>
         {
             account.Name = value;
             RefreshProfileName();
@@ -867,8 +913,8 @@ public partial class MailForm
         AddText("Organisation", account.Organisation, value => account.Organisation = value);
         var email = AddText("Email Address", account.Email, value => account.Email = value);
         AddText("Reply-To Address", account.ReplyTo, value => account.ReplyTo = value);
-        AddSection("Signature");
-        var signatureText = AddText("Signature Text/HTML (replaced by file if linked)", account.Signature, value => account.Signature = value, multiline: true);
+        AddSection("Signature", expanded: false);
+        var signatureText = AddText("Signature Text/HTML (if no file linked)", account.Signature, value => account.Signature = value, multiline: true);
         var enableHtmlSignature = new CheckBox { Text = "Written in HTML code", AutoSize = true, Checked = account.EnableHtmlSignature };
         enableHtmlSignature.CheckedChanged += (_, _) => account.EnableHtmlSignature = enableHtmlSignature.Checked;
         AddRow("", enableHtmlSignature);
@@ -880,8 +926,6 @@ public partial class MailForm
         var signatureActions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill };
         signatureActions.Controls.AddRange([chooseSignature, useTypedSignature]);
         AddRow("", signatureActions);
-        AddRow("", new Label { AutoSize = true,
-            Text = "Linked files are read when inserting a signature. Keeps typed text as a fallback." });
         void RefreshSignatureSource()
         {
             signatureFile.Text = account.SignatureFilePath;
@@ -928,12 +972,12 @@ public partial class MailForm
         };
         AddRow("Desktop notifications", notifications);
 
-        AddSection("Connection");
+        var connection = AddSection("Connection");
         var connectionStateFont = new Font(Font, FontStyle.Bold);
-        var connectionState = new Label { AutoSize = true, Font = connectionStateFont };
+        var connectionState = new SettingsTextLabel { AutoSize = true, Font = connectionStateFont };
         connectionState.Disposed += (_, _) => connectionStateFont.Dispose();
         AddRow("Connection status", connectionState);
-        var status = new Label
+        var status = new SettingsTextLabel
         {
             AutoSize = true,
             Text = account.RequiresOutlookSignIn ? OutlookSignInError : account.HasSavedSignIn
@@ -941,12 +985,15 @@ public partial class MailForm
                 : ""
         };
         AddRow("", status);
-        var gmailHelp = new Label
+        var connect = new Button { Text = "Connect to mail servers", AutoSize = true };
+        AddRow("", connect);
+        var incoming = AddSection("Incoming mail · IMAP", expanded: account.Mailbox is null);
+        var gmailHelp = new SettingsTextLabel
         {
             AutoSize = true,
             Dock = DockStyle.Top,
             Text = "Enable 2-Step Verification (2FA) in your Google Account, then generate an App Password. " +
-                "Enter that App Password in both password fields below."
+                "Enter that App Password in the IMAP and SMTP password fields below."
         };
         AddRow("Gmail", gmailHelp);
         fields.SizeChanged += (_, _) => WrapGmailHelp();
@@ -957,7 +1004,6 @@ public partial class MailForm
             int width = Math.Max(1, fields.ClientSize.Width - (int)fields.ColumnStyles[0].Width);
             gmailHelp.MaximumSize = new Size(width, 0);
         }
-        AddSection("Incoming mail · IMAP");
         var imapServer = AddText("IMAP Server", account.IncomingHost, value => account.IncomingHost = value);
         var imapPort = AddPort("IMAP Port", account.IncomingPort, value => account.IncomingPort = value);
         var imapUser = AddLinkedText("IMAP Username", email, "Same as Email Address", account.IncomingUsesEmail,
@@ -965,16 +1011,22 @@ public partial class MailForm
 
         const string passwordMask = "••••••••";
         var imapPassword = AddText("IMAP Password", account.Mailbox is null ? "" : passwordMask, _ => { }, password: true);
-        var imapStartTls = new CheckBox { Text = "Use STARTTLS", AutoSize = true, Checked = account.IncomingStartTls };
-        imapStartTls.CheckedChanged += (_, _) => account.IncomingStartTls = imapStartTls.Checked;
+        static ComboBox SecurityMode(bool startTls) => new()
+        {
+            DropDownStyle = ComboBoxStyle.DropDownList, Width = 220,
+            Items = { "Implicit TLS (SSL/TLS)", "STARTTLS (required)" },
+            SelectedIndex = startTls ? 1 : 0
+        };
+        var imapStartTls = SecurityMode(account.IncomingStartTls);
+        imapStartTls.SelectedIndexChanged += (_, _) => account.IncomingStartTls = imapStartTls.SelectedIndex == 1;
         AddRow("IMAP Security", imapStartTls);
-        AddSection("Outgoing mail · SMTP");
+        var outgoing = AddSection("Outgoing mail · SMTP", expanded: account.Mailbox is null);
         var smtpServer = AddText("SMTP Server", account.OutgoingHost, value => account.OutgoingHost = value);
         var smtpPort = AddPort("SMTP Port", account.OutgoingPort, value => account.OutgoingPort = value);
         var smtpUser = AddLinkedText("SMTP Username", email, "Same as Email Address", account.OutgoingUsesEmail,
             () => account.OutgoingUser, value => account.OutgoingUser = value, linked => account.OutgoingUsesEmail = linked);
 
-        AddRow("", new Label
+        AddRow("", new SettingsTextLabel
         {
             Text = "Use an SMTP provider authorized to send as your Email Address, including any alias. "
                 + "For your own domain, configure SPF, DKIM and DMARC with your provider.",
@@ -992,12 +1044,10 @@ public partial class MailForm
                 if (input.Text == passwordMask)
                     input.SelectAll();
             };
-        var smtpStartTls = new CheckBox { Text = "Use STARTTLS", AutoSize = true, Checked = account.OutgoingStartTls };
-        smtpStartTls.CheckedChanged += (_, _) => account.OutgoingStartTls = smtpStartTls.Checked;
+        var smtpStartTls = SecurityMode(account.OutgoingStartTls);
+        smtpStartTls.SelectedIndexChanged += (_, _) => account.OutgoingStartTls = smtpStartTls.SelectedIndex == 1;
         AddRow("SMTP Security", smtpStartTls);
-        AddSection("Connection actions & support");
-        var connect = new Button { Text = "Connect to mail servers", AutoSize = true };
-        AddRow("", connect);
+        AddSection("Connection tools & support", expanded: false);
         var testConnections = new Button { Text = "Test connections...", AutoSize = true };
         var cancelTest = new Button { Text = "Cancel test", AutoSize = true, Enabled = false };
         var accountDiagnostics = new Button { Text = "View / copy diagnostics...", AutoSize = true };
@@ -1006,9 +1056,9 @@ public partial class MailForm
             button.Margin = new Padding(0, 0, 6, 0);
         supportActions.Controls.AddRange([testConnections, cancelTest, accountDiagnostics]);
         AddRow("Support", supportActions);
-        var testStatus = new Label { AutoSize = true, MaximumSize = new Size(500, 0) };
+        var testStatus = new SettingsTextLabel { AutoSize = true, MaximumSize = new Size(500, 0), Text = "Run tests for results here." };
         AddRow("", testStatus);
-        AddRow("", new Label { AutoSize = true, MaximumSize = new Size(500, 0),
+        AddRow("", new SettingsTextLabel { AutoSize = true, MaximumSize = new Size(500, 0),
             Text = "Tests secure connection and sign-in separately for IMAP and SMTP. No email is sent. Results are included in diagnostics." });
         CancellationTokenSource? connectionTest = null;
         page.Disposed += (_, _) => connectionTest?.Cancel();
@@ -1045,6 +1095,7 @@ public partial class MailForm
         void ClearConnection()
         {
             CancelBackgroundCache(account);
+            account.ResolvedPaperclips = new(4096);
             activeKey = null;
             account.Mailbox = null;
             account.SignIn = null;
@@ -1077,8 +1128,8 @@ public partial class MailForm
             input.TextChanged += ConnectionEdited;
         imapPort.ValueChanged += ConnectionEdited;
         smtpPort.ValueChanged += ConnectionEdited;
-        imapStartTls.CheckedChanged += ConnectionEdited;
-        smtpStartTls.CheckedChanged += ConnectionEdited;
+        imapStartTls.SelectedIndexChanged += ConnectionEdited;
+        smtpStartTls.SelectedIndexChanged += ConnectionEdited;
 
         resetConnection.Click += (_, _) =>
         {
@@ -1094,8 +1145,8 @@ public partial class MailForm
                 smtpPort.Value = saved.OutgoingPort;
                 RestoreUsername(imapUser, saved.IncomingUsesEmail, saved.IncomingUser);
                 RestoreUsername(smtpUser, saved.OutgoingUsesEmail, saved.OutgoingUser);
-                imapStartTls.Checked = saved.IncomingStartTls;
-                smtpStartTls.Checked = saved.OutgoingStartTls;
+                imapStartTls.SelectedIndex = saved.IncomingStartTls ? 1 : 0;
+                smtpStartTls.SelectedIndex = saved.OutgoingStartTls ? 1 : 0;
                 account.Mailbox = saved.Mailbox;
                 account.ConnectionFailed = false;
                 activeKey = account.ConnectionKey();
@@ -1212,6 +1263,7 @@ public partial class MailForm
                 catch (Exception credentialError) when (credentialError is Win32Exception or InvalidOperationException)
                 {
                     status.Text = "Windows could not read the saved sign-in. Enter the passwords again.";
+                    incoming.Checked = outgoing.Checked = true;
                     return null;
                 }
             }
@@ -1223,7 +1275,9 @@ public partial class MailForm
                 smtpPassword.Text == passwordMask ? existing?.OutgoingPassword : smtpPassword.Text;
             if (string.IsNullOrEmpty(incomingPassword) || string.IsNullOrEmpty(outgoingPassword))
             {
-                status.Text = "Enter both IMAP and SMTP passwords.";
+                bool missingIncoming = string.IsNullOrEmpty(incomingPassword);
+                status.Text = missingIncoming ? "Enter the IMAP password." : "Enter the SMTP password.";
+                (missingIncoming ? incoming : outgoing).Checked = true;
                 (string.IsNullOrEmpty(incomingPassword) ? imapPassword : smtpPassword).Focus();
                 return null;
             }
@@ -1231,11 +1285,34 @@ public partial class MailForm
             return new SavedSignIn(key, incomingPassword, outgoingPassword);
         }
 
+        void RevealInvalidField(Field field)
+        {
+            var section = field switch
+            {
+                Field.Email => identity,
+                Field.ImapHost or Field.ImapPort => incoming,
+                Field.SmtpHost or Field.SmtpPort => outgoing,
+                _ => connection
+            };
+            section.Checked = true;
+            Control? input = field switch
+            {
+                Field.Email => email,
+                Field.ImapHost => imapServer,
+                Field.ImapPort => imapPort,
+                Field.SmtpHost => smtpServer,
+                Field.SmtpPort => smtpPort,
+                _ => null
+            };
+            input?.Focus();
+        }
+
         testConnections.Click += async (_, _) =>
         {
             if (account.ValidateConnection() is { } validation)
             {
                 testStatus.Text = validation.Message;
+                RevealInvalidField(validation.Field);
                 return;
             }
             var signIn = ReadConnectionSignIn();
@@ -1273,19 +1350,11 @@ public partial class MailForm
 
         connect.Click += async (_, _) =>
         {
+            connection.Checked = true;
             if (account.ValidateConnection() is { } error)
             {
                 status.Text = error.Message;
-                Control? invalidInput = error.Field switch
-                {
-                    Field.Email => email,
-                    Field.ImapHost => imapServer,
-                    Field.ImapPort => imapPort,
-                    Field.SmtpHost => smtpServer,
-                    Field.SmtpPort => smtpPort,
-                    _ => null
-                };
-                invalidInput?.Focus();
+                RevealInvalidField(error.Field);
                 return;
             }
             var signIn = ReadConnectionSignIn();
@@ -1376,7 +1445,13 @@ public partial class MailForm
             foreach (Control field in page.Controls.OfType<TableLayoutPanel>().Single().Controls)
             {
                 if (field is SettingsSectionHeading heading)
+                {
                     heading.DividerColor = border;
+                    heading.BackColor = heading.FlatAppearance.CheckedBackColor = surface;
+                    heading.ForeColor = ink;
+                    heading.FlatAppearance.MouseOverBackColor = chrome;
+                    heading.FlatAppearance.MouseDownBackColor = hover;
+                }
                 else if (field is Panel { Controls.Count: 1 } frame && frame.Controls[0] is TextBox input)
                 {
                     frame.BackColor = input.BackColor = surface;
@@ -1387,7 +1462,7 @@ public partial class MailForm
                     port.BackColor = surface;
                     port.ForeColor = ink;
                 }
-                else if (field is LinkLabel link)
+                else if (field is Panel { Controls.Count: 1 } linkHost && linkHost.Controls[0] is LinkLabel link)
                 {
                     link.LinkColor = link.VisitedLinkColor = ink;
                     link.ActiveLinkColor = muted;
