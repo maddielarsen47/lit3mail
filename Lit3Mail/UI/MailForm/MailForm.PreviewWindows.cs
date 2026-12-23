@@ -87,7 +87,8 @@ public partial class MailForm
         window.Deactivate += (_, _) => CheckMailWindowFocus();
         window.Disposed += (_, _) => previewWindows.Remove(window);
         window.ApplyTheme(this);
-        window.Show(this);
+        // An owned window would minimize with the mail list and bring it forward on activation.
+        window.Show();
 
         async Task RunAction(string action, PreviewWindow source)
         {

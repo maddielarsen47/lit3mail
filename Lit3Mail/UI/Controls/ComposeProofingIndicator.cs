@@ -61,7 +61,8 @@ internal sealed class ComposeProofingIndicator : IDisposable
             }
             var found = await Task.Run(() => ComposeProofing.Check(text, language, includeSuggestions: false));
             if (disposed || request != version) return;
-            Update(found.Count > 0, found.Count > 0 ? $"{found.Count} spelling or basic grammar suggestions — click Check or press F7" :
+            int count = found.Count(editor.ShouldReport);
+            Update(count > 0, count > 0 ? $"{count} spelling or basic grammar suggestions — click Check or press F7" :
                 "No spelling or basic grammar suggestions (F7)");
         }
         catch (Exception error) when (error is COMException or TypeLoadException or UnauthorizedAccessException)

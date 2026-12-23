@@ -552,24 +552,30 @@ internal sealed class HtmlMailPreview : WebView2
                     const expandedImages = new WeakMap();
                     const canExpand = image => image.naturalWidth > 0 && image.naturalHeight > 0 &&
                         (image.naturalWidth > image.width || image.naturalHeight > image.height);
-                    let hoveredImage, hoverStyle;
-                    function restoreStyle(image, original) {
-                        if (original === null) image.removeAttribute('style');
-                        else image.setAttribute('style', original);
+                    let hoveredElement, hoverStyle;
+                    function restoreStyle(element, original) {
+                        // Flush pending CSSOM changes before removing a temporary inline style.
+                        if (original === null) {
+                            element.getAttribute('style');
+                            element.removeAttribute('style');
+                        } else element.setAttribute('style', original);
                     }
                     function restoreCursor() {
-                        if (!hoveredImage) return;
-                        restoreStyle(hoveredImage, hoverStyle);
-                        hoveredImage = null;
+                        if (!hoveredElement) return;
+                        restoreStyle(hoveredElement, hoverStyle);
+                        hoveredElement = null;
                     }
-                    function showZoomCursor(image) {
+                    function showHoverCursor(element) {
                         restoreCursor();
-                        if (!image || expandedImages.has(image) || !canExpand(image)) return;
-                        hoveredImage = image;
-                        hoverStyle = image.getAttribute('style');
-                        image.style.setProperty('cursor', 'zoom-in', 'important');
+                        const zoom = element.matches('img') && !expandedImages.has(element) && canExpand(element);
+                        // Check the hovered child's computed style, including inherited and :hover rules.
+                        if (!zoom && (!element.closest('a:any-link') ||
+                            !['auto', 'default', 'text'].includes(getComputedStyle(element).cursor))) return;
+                        hoveredElement = element;
+                        hoverStyle = element.getAttribute('style');
+                        element.style.setProperty('cursor', zoom ? 'zoom-in' : 'pointer', 'important');
                     }
-                    document.addEventListener('pointerover', event => showZoomCursor(event.target.closest?.('img')));
+                    document.addEventListener('pointerover', event => showHoverCursor(event.target));
                     document.addEventListener('pointerout', restoreCursor);
                     document.addEventListener('click', event => {
                         const image = event.target.closest?.('img');
@@ -582,7 +588,7 @@ internal sealed class HtmlMailPreview : WebView2
                                 const original = expandedImages.get(image);
                                 expandedImages.delete(image);
                                 restoreStyle(image, original);
-                                if (image.matches(':hover')) showZoomCursor(image);
+                                if (image.matches(':hover')) showHoverCursor(image);
                             } else if (canExpand(image)) {
                                 expandedImages.set(image, image.getAttribute('style'));
                                 for (const [name, value] of Object.entries({
@@ -867,7 +873,11 @@ internal sealed class HtmlMailPreview : WebView2
         writer.Write("""
             <!doctype html><html><head><meta charset="utf-8">
             <meta name="referrer" content="no-referrer">
-            <style>html { background-color: white; color: black; color-scheme: light; } body { font-family: 'Segoe UI', sans-serif; overflow-wrap: anywhere; margin: 0; padding: 16px; box-sizing: border-box; } img { max-width: 100%; }</style>
+            <style>
+            html { background-color: white; color: black; color-scheme: light; }
+            body { font-family: 'Segoe UI', sans-serif; overflow-wrap: anywhere; margin: 0; padding: 16px; box-sizing: border-box; }
+            img { max-width: 100%; }
+            </style>
             """);
         writer.Write("</head>");
 

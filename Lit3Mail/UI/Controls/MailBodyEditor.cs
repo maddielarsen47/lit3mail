@@ -67,6 +67,12 @@ internal sealed class MailBodyEditor : RichTextBox
 
     internal event EventHandler? ProofingCompleted;
 
+    // Edits can move an ignored word. Match its text and issue type across checks.
+    private readonly HashSet<(bool Spelling, string Text)> ignoredIssues = [];
+    internal void IgnoreIssue(ProofingIssue issue) => ignoredIssues.Add((issue.Spelling, issue.Text));
+    internal bool ShouldReport(ProofingIssue issue) => !ignoredIssues.Contains((issue.Spelling, issue.Text));
+    internal void ClearIgnoredIssues() => ignoredIssues.Clear();
+
     internal void ShowProofing()
     {
         if (ReadOnly) return;

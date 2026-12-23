@@ -1197,7 +1197,9 @@ internal static partial class Program
             var draft = exact with { Folder = "Drafts", Subject = "Search result draft" };
             list.Items.Add(new ListViewItem(draft.Subject) { Tag = draft }).Selected = true;
             typeof(ListView).GetMethod("OnItemActivate", Instance)!.Invoke(list, [EventArgs.Empty]);
-            var preview = form.OwnedForms.Single(window => window.Text.StartsWith(draft.Subject));
+            var preview = Application.OpenForms.Cast<Form>().Single(window => window.Text.StartsWith(draft.Subject));
+            Check(preview.Owner is null && preview.ShowInTaskbar && preview.TopLevel,
+                "Email windows can be activated independently of the mail list");
             var actions = (FlowLayoutPanel)preview.GetType().GetField("actions", Instance)!.GetValue(preview)!;
             Check(searchWindow.Visible && preview.Visible && selection.GetValue(form) == inbox &&
                 actions.Controls.OfType<Button>().Any(button => button.Visible && button.Tag as string == "Edit Draft"),
@@ -1897,11 +1899,36 @@ internal static partial class Program
         {
             try
             {
-                var first = new MailContent("First message", Html: "<body style='margin:0;padding:0'>First message</body>");
+                var first = new MailContent("First message", Html: """
+                    <body style="margin:0;padding:0">First message
+                    <a href="https://example.test/" target="_blank"><table style="display:inline-block"><tr>
+                    <td style="cursor:auto;padding:10px 25px"><span>Join meeting</span></td>
+                    </tr></table></a><span id="plain" style="cursor:text">Meeting details</span>
+                    <a href="https://example.test/" style="cursor:default" id="link">
+                    <span style="cursor:text!important">Text</span><span style="cursor:help">Help</span>
+                    <span style="cursor:not-allowed">Disabled</span><span style="cursor:crosshair">Target</span></a>
+                    <a id="placeholder" style="cursor:auto">No destination</a></body>
+                    """);
                 Task<bool> loading = preview.DisplayAsync(first, showRemoteImages: false);
                 Check(preview.Visible && !preview.IsShowingDocument, "initial browser render stays visible behind its loading cover");
                 Check(await loading, "blocked-content preview reaches a painted frame");
                 Check(preview.IsShowingDocument, "loading cover is removed only after the preview is painted");
+                var hoverResult = await preview.CoreWebView2.ExecuteScriptAsync("""
+                    (() => {
+                        const check = (selector, expected) => {
+                            const target = document.querySelector(selector);
+                            const original = target.getAttribute('style');
+                            target.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+                            const cursor = getComputedStyle(target).cursor;
+                            target.dispatchEvent(new PointerEvent('pointerout', { bubbles: true }));
+                            return cursor === expected && target.getAttribute('style') === original ? true : [selector, cursor, original, target.getAttribute('style')];
+                        };
+                        return [...['td', 'td span', '#link', '#link span'].map(selector => check(selector, 'pointer')),
+                            check('#link span:nth-child(2)', 'help'), check('#link span:nth-child(3)', 'not-allowed'),
+                            check('#link span:nth-child(4)', 'crosshair'), check('#plain', 'text'), check('#placeholder', 'auto')].filter(value => value !== true);
+                    })()
+                    """);
+                Check(hoverResult == "[]", "Link hover replaces only auto, default and text cursors and restores original styles " + hoverResult);
 
                 using (var moveMenu = new ContextMenuStrip())
                 {

@@ -1057,7 +1057,8 @@ public partial class MailForm : Form, IMessageFilter
             field.ForeColor = ink;
         }
         foreach (var button in new[] { newEmail, checkMail, localDrafts, settings, openEml, updateNotice, backToMail, addAccount, backFromCompose,
-            sendMail, saveDraft, attachFiles, editDraft, messageDetails, reply, replyAll, forward, notSpam, moveMail, deleteMail, showImages, retryPreview, showComposeQuoteImages }.Concat(composeActionCopies))
+            sendMail, saveDraft, attachFiles, editDraft, messageDetails, reply, replyAll, forward, notSpam, moveMail, deleteMail, showImages, retryPreview, showComposeQuoteImages }
+            .Concat(composeActionCopies).Concat(discardQuoteButtons))
         {
             StyleButton(button, chrome, ink, border, selectedBackground);
         }

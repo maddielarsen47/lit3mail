@@ -52,6 +52,7 @@ public partial class MailForm
     private readonly RowStyle composeQuoteRow = new(SizeType.Absolute, 0);
     private readonly Label composeQuoteLabel = new() { Text = "Quote (read-only)", AutoSize = true, Visible = false };
     private readonly List<Button> composeActionCopies = [];
+    private readonly List<Button> discardQuoteButtons = [];
     private readonly PaddedMailBody composeQuoteFallback = new()
     {
         Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = RichTextBoxScrollBars.Vertical, DetectUrls = false,
@@ -112,6 +113,7 @@ public partial class MailForm
         public bool ChangingReplyTo;
         public bool UsesDefaultReplyTo = true;
         public ComposeHtmlQuote? HtmlQuote;
+        public ComposeSignatureRange PlainQuote;
         public (string Header, MailContent Message)? QuoteImageSource;
         public bool ShowQuoteImages;
     }
@@ -136,6 +138,7 @@ public partial class MailForm
                 return;
             string body = composeBody.Text;
             composeSession.Signature = composeSession.Signature.TrackEdit(composeSession.PreviousBody, body, composeBody.SelectionStart);
+            TrackPlainQuote(body);
             composeSession.PreviousBody = body;
         };
         composeReplyTo.TextChanged += (_, _) =>
@@ -213,6 +216,11 @@ public partial class MailForm
         composeAutoSaveStatus.Text = database is null ? "" : "Drafts save automatically on this computer.";
         sendMail.Enabled = ComposeSender?.Mailbox is not null;
         saveDraft.Enabled = database is not null || sendMail.Enabled;
+        string body = composeBody.Text;
+        int header = composeSession.HtmlQuote is null && composeSession.Response is not null
+            ? ComposeHtmlQuote.FindHeader(body) : -1;
+        composeSession.PlainQuote = header < 0 ? default : new(header, body.Length - header);
+        UpdateDiscardQuoteButtons();
         composeAddressDetails.Checked = HasComposeAddressDetails();
         var window = composeWindow ?? CreateComposeWindow();
         composePage.Show();
@@ -282,6 +290,7 @@ public partial class MailForm
         if (composeWindow is not { } window)
             return;
         RememberComposeWindowSize(window);
+        composeBody.ClearIgnoredIssues();
         composeWindow = null;
         Controls.Add(composePage);
         window.Dispose();
@@ -357,12 +366,42 @@ public partial class MailForm
             ReplaceSignature(replacement);
     }
 
-    private void CloseCompose()
+    // Plain-text quotes share the editor with the reply. Keep text typed on
+    // either side of the quote outside the range removed by Discard Quote.
+    private void TrackPlainQuote(string body)
     {
-        bool wasVisible = composePage.Visible;
-        recipientAutocomplete?.SetAccount(null, null);
-        composePage.Hide();
-        DisposeComposeWindow();
+        if (composeSession.PlainQuote.Length == 0)
+            return;
+        composeSession.PlainQuote = composeSession.PlainQuote.TrackEdit(
+            composeSession.PreviousBody, body, composeBody.SelectionStart);
+        if (composeSession.PlainQuote.Length == 0)
+            UpdateDiscardQuoteButtons();
+    }
+
+    private void UpdateDiscardQuoteButtons()
+    {
+        foreach (var button in discardQuoteButtons)
+            button.Visible = composeSession.HtmlQuote is not null || composeSession.PlainQuote.Length > 0;
+    }
+
+    private void DiscardComposeQuote()
+    {
+        if (composeSession.PlainQuote is { Length: > 0 } quote)
+        {
+            int start = quote.Start;
+            if (start >= 2 && composeBody.Text.AsSpan(start - 2, 2).SequenceEqual("\n\n"))
+                start -= 2;
+            composeBody.Select(start, quote.End - start);
+            composeBody.SelectedText = "";
+        }
+        ClearComposeQuote();
+        composeBody.Focus();
+    }
+
+    private void ClearComposeQuote()
+    {
+        ++composeQuoteDisplayAttempt;
+        composeSession.PlainQuote = default;
         composeQuotePreview?.ClearDisplay();
         renderedComposeQuote = null;
         composeQuoteFallback.Clear();
@@ -370,6 +409,16 @@ public partial class MailForm
         composeSession.HtmlQuote = null;
         composeSession.QuoteImageSource = null;
         composeSession.ShowQuoteImages = false;
+        UpdateDiscardQuoteButtons();
+    }
+
+    private void CloseCompose()
+    {
+        bool wasVisible = composePage.Visible;
+        recipientAutocomplete?.SetAccount(null, null);
+        composePage.Hide();
+        DisposeComposeWindow();
+        ClearComposeQuote();
         composeSession.Response = null;
         composeSession.CloseBaseline = composeSession.Baseline = null;
         composeAutoSaveStatus.Text = "";
@@ -422,6 +471,7 @@ public partial class MailForm
             }
 
             composeSession.Signature = new(oldRange.Start, composeBody.TextLength - originalLength + oldRange.Length);
+            TrackPlainQuote(composeBody.Text);
             composeSession.PreviousBody = composeBody.Text;
             int start = AdjustPosition(selectionStart);
             composeBody.Select(start, AdjustPosition(selectionEnd) - start);
@@ -1593,6 +1643,14 @@ public partial class MailForm
             };
             AddButton(backFromCompose, new Padding(0, 0, 8, 0));
             AddButton(saveDraft, new Padding(0, 0, 8, 0));
+            var discardQuote = new Button
+            {
+                Text = "Discard Quote", AutoSize = true, Visible = false,
+                FlatStyle = FlatStyle.Flat, Margin = new Padding(0, 0, 8, 0)
+            };
+            discardQuote.Click += (_, _) => DiscardComposeQuote();
+            discardQuoteButtons.Add(discardQuote);
+            row.Controls.Add(discardQuote);
             if (copy)
             {
                 AddButton(attachFiles, Padding.Empty);

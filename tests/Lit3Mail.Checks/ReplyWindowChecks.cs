@@ -214,13 +214,44 @@ internal static partial class Program
                     "me@example.test", "reader@example.test", "", "", BccAddresses: "hidden@example.test; second@example.test");
                 foreach (var (reply, all) in new[] { (true, false), (true, true), (false, false) })
                 {
-                    await (Task)open.Invoke(form, [reply, all, sent, original, new MailContent("Original"), false])!;
+                    var content = new MailContent("Original", Html: all ? "<p>Original</p>" : null);
+                    await (Task)open.Invoke(form, [reply, all, sent, original, content, false])!;
                     var editor = ((IEnumerable<MailForm>)Field(form, "replyEditors")).Last();
                     var bcc = (Control)Field(editor, "composeBcc");
                     Check(reply ? bcc.Text == original.BccAddresses && bcc.Visible && ((Control)Field(editor, "composeReplyTo")).Visible
                         : bcc.Text == "", "Sent replies visibly restore BCC recipients and forwards omit them");
                     Check(!((MailBodyEditor)Field(editor, "composeBody")).Text.Contains("hidden@example.test"),
                         "Sent BCC stays out of quoted headers");
+                    var buttons = (List<Button>)Field(editor, "discardQuoteButtons");
+                    Check(buttons.Count == 2 && buttons.All(button => button.Visible &&
+                        button.Parent!.Controls[button.Parent.Controls.IndexOf(button) - 1].Text == "Save Draft"),
+                        "Discard Quote follows Save Draft in both action rows");
+                    if (all)
+                    {
+                        var theme = (ComboBox)Field(editor, "theme");
+                        var saveButton = (Button)Field(editor, "saveDraft");
+                        foreach (int index in new[] { 1, 2 })
+                        {
+                            theme.SelectedIndex = index;
+                            Check(buttons.All(button => button.BackColor == saveButton.BackColor &&
+                                button.ForeColor == saveButton.ForeColor && button.FlatStyle == FlatStyle.Flat &&
+                                (!SystemInformation.HighContrast || button.BackColor == SystemColors.Control)),
+                                $"Discard Quote matches Save Draft in {theme.Text}");
+                        }
+                    }
+                    var body = (MailBodyEditor)Field(editor, "composeBody");
+                    body.Select(0, 0);
+                    body.SelectedText = "Keep this";
+                    body.Select(0, 4);
+                    body.ToggleFormat(MailBodyEditor.Format.Bold);
+                    buttons[reply ? 0 : 1].PerformClick();
+                    body.Select(0, 4);
+                    var session = Field(editor, "composeSession");
+                    Check(body.Text == "Keep this" && body.HasFormat(MailBodyEditor.Format.Bold) &&
+                        buttons.All(button => !button.Visible) && !((Control)Field(editor, "composeQuoteHost")).Visible &&
+                        session.GetType().GetField("HtmlQuote", Instance)!.GetValue(session) is null &&
+                        session.GetType().GetField("Response", Instance)!.GetValue(session) is not null,
+                        "Discard Quote removes the original and preserves formatted text and response metadata");
                 }
             }
             catch (Exception error) { failure = error; }

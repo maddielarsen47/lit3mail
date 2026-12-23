@@ -181,10 +181,36 @@ internal static partial class Program
                     "Check button turns red when live spelling finds a mistake");
                 Check(editor.Rtf == rtf && editor.SelectionStart == 6 && editor.SelectionLength == 0,
                     "Live checking leaves message formatting and the caret untouched");
+                using (var review = new ComposeProofingDialog(editor))
+                {
+                    var ignore = (Button)typeof(ComposeProofingDialog).GetField("ignore", Instance)!.GetValue(review)!;
+                    var issues = (ListBox)typeof(ComposeProofingDialog).GetField("issues", Instance)!.GetValue(review)!;
+                    review.Show(editor.FindForm());
+                    await WaitFor(() => ignore.Enabled && issues.SelectedItem is ProofingIssue { Text: "mispellled" });
+                    ignore.PerformClick();
+                    Check(issues.Items.Count == 0 && !editor.ShouldReport(spelling), "Ignore removes the selected spelling issue");
+                    review.Close();
+                }
+                editor.SetPlainText("Hello again mispellled world.");
+                await WaitFor(() => checkButton.AccessibleDescription?.StartsWith("No spelling") == true);
+                using (var review = new ComposeProofingDialog(editor))
+                {
+                    var status = (Label)typeof(ComposeProofingDialog).GetField("status", Instance)!.GetValue(review)!;
+                    review.Show(editor.FindForm());
+                    await WaitFor(() => status.Text.StartsWith("No spelling"));
+                    review.Close();
+                }
+                using var otherEditor = new MailBodyEditor();
+                Check(!editor.ShouldReport(spelling) && otherEditor.ShouldReport(spelling),
+                    "Ignore survives edits and reopening proofing only in the current message");
+                editor.SetPlainText("Hello mispellled world. They is ready.");
+                await WaitFor(() => checkButton.Text == "Check !");
                 editor.SetPlainText("Hello world.");
                 await WaitFor(() => checkButton.AccessibleDescription?.StartsWith("No spelling") == true);
                 Check(checkButton.Text == "Check" && checkButton.ForeColor != Color.Firebrick && checkButton.ForeColor != Color.Salmon,
                     "Correcting the text clears the live warning");
+                typeof(MailForm).GetMethod("DisposeComposeWindow", Instance)!.Invoke(controller, null);
+                Check(editor.ShouldReport(spelling), "Closing the compose window clears ignored words");
             }
             catch (Exception error) { failure = error; }
             finally { host.Close(); }

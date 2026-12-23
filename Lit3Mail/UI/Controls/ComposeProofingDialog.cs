@@ -14,7 +14,6 @@ internal sealed class ComposeProofingDialog : Form
     private readonly Button ignore = new() { Text = "Ignore", AutoSize = true };
     private readonly Button add = new() { Text = "Add to dictionary", AutoSize = true };
     private readonly Button recheck = new() { Text = "Check again", AutoSize = true };
-    private readonly HashSet<(int Start, string Text)> ignored = [];
     private string snapshot = "";
     private bool busy;
     private bool checkQueued;
@@ -82,15 +81,17 @@ internal sealed class ComposeProofingDialog : Form
             if (issues.SelectedItem is not ProofingIssue issue || !SnapshotMatches()) return;
             editor.Select(issue.Start, issue.Length);
             editor.SelectedText = replacement.Text;
-            ignored.Clear();
             await CheckAsync();
         };
         ignore.Click += (_, _) =>
         {
             if (issues.SelectedItem is not ProofingIssue issue) return;
-            ignored.Add((issue.Start, issue.Text));
+            editor.IgnoreIssue(issue);
             int index = issues.SelectedIndex;
-            issues.Items.RemoveAt(index);
+            for (int i = issues.Items.Count - 1; i >= 0; i--)
+                if (!editor.ShouldReport((ProofingIssue)issues.Items[i]!))
+                    issues.Items.RemoveAt(i);
+            UpdateStatus();
             if (issues.Items.Count > 0) issues.SelectedIndex = Math.Min(index, issues.Items.Count - 1);
             SelectIssue();
         };
@@ -105,11 +106,10 @@ internal sealed class ComposeProofingDialog : Form
             finally { if (!IsDisposed) SetBusy(false); }
             if (!IsDisposed && added) await CheckAsync();
         };
-        recheck.Click += async (_, _) => { ignored.Clear(); await CheckAsync(); };
+        recheck.Click += async (_, _) => await CheckAsync();
         language.SelectedIndexChanged += async (_, _) =>
         {
             ComposeProofing.PreferredLanguage = (language.SelectedItem as Language)?.Tag;
-            ignored.Clear();
             await CheckAsync();
         };
         Shown += async (_, _) =>
@@ -162,8 +162,8 @@ internal sealed class ComposeProofingDialog : Form
             var found = await Task.Run(() => ComposeProofing.Check(text, selected.Tag));
             if (IsDisposed || editor.IsDisposed || (language.SelectedItem as Language)?.Tag != selected.Tag) return;
             issues.Items.Clear();
-            issues.Items.AddRange(found.Where(issue => !ignored.Contains((issue.Start, issue.Text))).Cast<object>().ToArray());
-            status.Text = issues.Items.Count == 0 ? "No spelling or basic grammar suggestions." : $"{issues.Items.Count} suggestions. Changes are applied only when you choose Replace.";
+            issues.Items.AddRange(found.Where(editor.ShouldReport).Cast<object>().ToArray());
+            UpdateStatus();
             if (issues.Items.Count > 0) issues.SelectedIndex = 0;
         }
         catch (Exception error) when (error is COMException or UnauthorizedAccessException)
@@ -179,6 +179,10 @@ internal sealed class ComposeProofingDialog : Form
             }
         }
     }
+
+    private void UpdateStatus() => status.Text = issues.Items.Count == 0
+        ? "No spelling or basic grammar suggestions."
+        : $"{issues.Items.Count} suggestions. Changes are applied only when you choose Replace.";
 
     private void SetBusy(bool value)
     {
