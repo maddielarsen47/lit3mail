@@ -6,6 +6,15 @@ namespace Lit3Mail;
 // plain text and HTML fallbacks have the same reading inset as HTML previews.
 internal sealed class PaddedMailBody : RichTextBox
 {
+    internal event Action<string>? OpenMailtoRequested;
+
+    protected override void OnLinkClicked(LinkClickedEventArgs e)
+    {
+        base.OnLinkClicked(e);
+        if (e.LinkText is { } address)
+            HtmlMailPreview.OpenClickedLink(this, address, true, OpenMailtoRequested);
+    }
+
     internal void ShowFind() => PreviewFind.Show(this);
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)

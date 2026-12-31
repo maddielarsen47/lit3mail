@@ -748,9 +748,13 @@ internal sealed partial class LocalDatabase(string path) : IDisposable
     }
 
     public IReadOnlyList<MailSummary> SearchFolderCache(Guid account, string folder, string connectionKey,
-        string query, CancellationToken token)
+        string query, CancellationToken token) =>
+        SearchFolderCache(account, folder, connectionKey, MailSearch.Parse(query), token);
+
+    internal IReadOnlyList<MailSummary> SearchFolderCache(Guid account, string folder, string connectionKey,
+        MailSearch.Query parsed, CancellationToken token)
     {
-        var parsed = MailSearch.Parse(query);
+        token.ThrowIfCancellationRequested();
         if (!parsed.Valid)
             return [];
         var matches = new List<MailSummary>();
@@ -784,11 +788,13 @@ internal sealed partial class LocalDatabase(string path) : IDisposable
         while (reader.Read())
         {
             token.ThrowIfCancellationRequested();
-            if (Guid.TryParse(reader.GetString(0), out var id) && remaining.TryGetValue(id, out var candidate))
+            if (Guid.TryParse(reader.GetString(0), out var id) && remaining.Remove(id, out var candidate))
             {
                 string body = reader.GetString(1);
                 if (MailSearch.BodyMatches(body, candidate.Terms))
                     matches.Add(candidate.Mail);
+                if (remaining.Count == 0)
+                    break;
             }
         }
         return matches;
@@ -1242,6 +1248,30 @@ internal sealed partial class LocalDatabase(string path) : IDisposable
 
     // Retain the completion timestamp when the image budget evicts a preview.
     // Only explicit opens should re-fetch those images.
+    // An empty folder is a valid arrival boundary. A missing row, including
+    // one for a different connection, means this is the first sync.
+    internal HashSet<Guid>? CachedFolderIds(Guid account, string folder, string connectionKey)
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandTimeout = 1;
+        command.CommandText = """
+            SELECT json_extract(item.value, '$.Id')
+            FROM folder_cache LEFT JOIN json_each(summaries) AS item
+            WHERE account_id = $account AND folder = $folder AND connection_key = $connection
+            """;
+        AddFolderParameters(command, account, folder, connectionKey);
+        using var reader = command.ExecuteReader();
+        HashSet<Guid>? ids = null;
+        while (reader.Read())
+        {
+            ids ??= [];
+            if (!reader.IsDBNull(0) && Guid.TryParse(reader.GetString(0), out var id))
+                ids.Add(id);
+        }
+        return ids;
+    }
+
     public HashSet<Guid> GetCachedMessageBodies(Guid account, string folder, string connectionKey)
     {
         using var connection = Open();
@@ -1251,8 +1281,10 @@ internal sealed partial class LocalDatabase(string path) : IDisposable
             SELECT message_id FROM message_body_cache
             WHERE account_id = $account AND folder = $folder AND connection_key = $connection
               AND html IS NOT NULL AND preview_cached_at IS NOT NULL AND attachment_list IS NOT NULL
+              AND octet_length(body) <= $maxPartBytes AND octet_length(html) <= $maxPartBytes
             """;
         AddFolderParameters(command, account, folder, connectionKey);
+        command.Parameters.AddWithValue("$maxPartBytes", MaxCachedBodyPartBytes);
         using var reader = command.ExecuteReader();
         var ids = new HashSet<Guid>();
         while (reader.Read())
@@ -1261,6 +1293,21 @@ internal sealed partial class LocalDatabase(string path) : IDisposable
                 ids.Add(id);
         }
         return ids;
+    }
+
+    internal string? LoadBodyExcerpt(Guid account, string folder, string connectionKey, Guid message)
+    {
+        using var connection = Open();
+        using var command = connection.CreateCommand();
+        command.CommandTimeout = 1;
+        command.CommandText = """
+            SELECT substr(body, 1, $length) FROM message_body_cache
+            WHERE account_id = $account AND folder = $folder AND connection_key = $connection AND message_id = $message
+            """;
+        command.Parameters.AddWithValue("$length", MailPreviewText.ExcerptScanLength);
+        AddFolderParameters(command, account, folder, connectionKey);
+        command.Parameters.AddWithValue("$message", message.ToString());
+        return command.ExecuteScalar() as string;
     }
 
     public MailContent? LoadMessageBody(Guid account, string folder, string connectionKey, Guid message)

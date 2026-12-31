@@ -13,8 +13,12 @@ public partial class MailForm
         public ServerMailbox Mailbox { get; } = mailbox;
         public Dictionary<string, ServerMailbox.FolderPosition> Positions { get; set; } = new();
     }
-    private sealed record NotificationCheck(MailAccount Account, MailNotificationCursor Cursor, string Folder, int Count,
-        ServerMailbox.ArrivalPreview? Preview = null, bool HasUnread = false, IReadOnlySet<Guid>? MessageIds = null);
+    private sealed record ArrivalPreview(Guid MessageId, string Subject, string Text);
+    private sealed record NotificationCheck(MailAccount Account, MailNotificationCursor Cursor, string Folder,
+        IReadOnlySet<Guid> MessageIds, ArrivalPreview? Preview = null)
+    {
+        internal int Count => MessageIds.Count;
+    }
     private sealed record PreparedMailReminder(NotificationCheck Check, IReadOnlyList<MailSummary> Summaries);
 
     private readonly Dictionary<MailAccount, MailNotificationCursor> notificationCursors = new();
@@ -110,36 +114,36 @@ public partial class MailForm
                         if (database is not { } store)
                             return (PreparedMailReminder?)null;
                         string? revision = store.GetFolderCacheRevision(check.Account.Id, check.Folder);
-                        var summaries = await check.Cursor.Mailbox.ListAsync(check.Folder, "", timeout.Token,
-                            null, LocalDatabase.FolderCacheLimit);
+                        var summaries = store.LoadFolderCache(check.Account.Id, check.Folder, key);
+                        var cached = store.GetCachedMessageBodies(check.Account.Id, check.Folder, key);
+                        // A foreground or background sync may already have done all the work.
+                        if (!check.MessageIds.IsSubsetOf(cached) ||
+                            !check.MessageIds.IsSubsetOf(summaries.Select(mail => mail.Id)))
+                        {
+                            summaries = await check.Cursor.Mailbox.ListAsync(check.Folder, "", timeout.Token,
+                                null, LocalDatabase.FolderCacheLimit, downloads: new ArrivalDownloads(store, check.Account.Id,
+                                    check.Folder, key, check.Cursor.Mailbox, timeout.Token, check.MessageIds));
+                            timeout.Token.ThrowIfCancellationRequested();
+                            if (!store.SaveFolderCache(check.Account.Id, check.Folder, key, summaries,
+                                onlyIfUnchanged: true, expectedRevision: revision))
+                                return null;
+                            cached = store.GetCachedMessageBodies(check.Account.Id, check.Folder, key);
+                        }
                         timeout.Token.ThrowIfCancellationRequested();
-                        var unread = UnreadReminderMessages(summaries, check.MessageIds ??
-                            (check.Preview is { } original ? new HashSet<Guid> { original.MessageId } : new HashSet<Guid>()));
+                        var unread = UnreadReminderMessages(summaries, check.MessageIds)
+                            .Where(mail => cached.Contains(mail.Id)).ToArray();
                         if (unread.Length == 0)
-                            return new PreparedMailReminder(check with { Count = 0 }, summaries);
-                        var newest = unread.OrderByDescending(mail => mail.Date).First();
+                            return new PreparedMailReminder(check with { MessageIds = new HashSet<Guid>() }, summaries);
+                        var ids = unread.Select(mail => mail.Id).ToHashSet();
+                        var newest = unread.MaxBy(mail => mail.Date)!;
+                        var body = store.LoadMessageBody(check.Account.Id, check.Folder, key, newest.Id);
+                        if (body is null) return null;
+                        string snippet = body.Body[..Math.Min(body.Body.Length, 8192)];
                         var currentCheck = check with
                         {
-                            Count = unread.Length,
-                            MessageIds = unread.Select(mail => mail.Id).ToHashSet(),
-                            Preview = check.Preview?.MessageId == newest.Id ? check.Preview :
-                                new ServerMailbox.ArrivalPreview(newest.Id, new DateTimeOffset(newest.Date), newest.Subject, null)
+                            MessageIds = ids,
+                            Preview = new ArrivalPreview(newest.Id, newest.Subject, ServerMailbox.ReadReminderText(snippet))
                         };
-                        store.SaveFolderCache(check.Account.Id, check.Folder, key, summaries,
-                            onlyIfUnchanged: true, expectedRevision: revision);
-                        if (currentCheck.Preview is { } target)
-                        {
-                            if (!store.LoadFolderCache(check.Account.Id, check.Folder, key).Any(mail => mail.Id == target.MessageId && !mail.Read))
-                                return null; // A concurrent folder update won; retry against its new revision.
-                            if (!store.GetCachedMessageBodies(check.Account.Id, check.Folder, key).Contains(target.MessageId))
-                            {
-                                var content = await check.Cursor.Mailbox.LoadContentAsync(target.MessageId, timeout.Token);
-                                timeout.Token.ThrowIfCancellationRequested();
-                                if (!content.PreviewTooLarge)
-                                    store.SaveMessageBody(check.Account.Id, check.Folder, key, target.MessageId, content,
-                                        completePreview: true);
-                            }
-                        }
                         return new PreparedMailReminder(currentCheck, summaries);
                     }, timeout.Token);
                     if (prepared is not null && !timeout.IsCancellationRequested && IsCurrent(check.Account, check.Cursor) &&
@@ -185,11 +189,12 @@ public partial class MailForm
         var existing = messages.Rows.Cast<DataGridViewRow>().Select(row => (MailSummary)row.Tag!).ToArray();
         var present = existing.Select(mail => mail.Id).ToHashSet();
         pendingMoves.TryGetValue((entry, check.Cursor.Mailbox), out var moving);
-        var arrivals = prepared.Summaries.Where(mail => !present.Contains(mail.Id) && moving?.Contains(mail.Id) != true).ToArray();
+        var arrivals = prepared.Summaries.Where(mail => check.MessageIds.Contains(mail.Id) &&
+            !present.Contains(mail.Id) && moving?.Contains(mail.Id) != true).ToArray();
         if (arrivals.Length > 0)
             RenderFolder(existing.Concat(arrivals).ToArray(), SelectedMessage);
-        return check.Preview is null || messages.Rows.Cast<DataGridViewRow>()
-            .Any(row => row.Tag is MailSummary mail && mail.Id == check.Preview.MessageId);
+        return check.MessageIds.IsSubsetOf(messages.Rows.Cast<DataGridViewRow>()
+            .Select(row => ((MailSummary)row.Tag!).Id));
     }
 
     private void OnNotificationInvoked(AppNotificationManager _, AppNotificationActivatedEventArgs args)
@@ -415,9 +420,7 @@ public partial class MailForm
             if (!timeout.IsCancellationRequested && !IsDisposed && IsCurrent(account, cursor))
             {
                 cursor.Positions = positions;
-                foreach (var arrival in arrivals)
-                    QueueArrivalCache(account, arrival.Folder, arrival.MessageIds);
-                return arrivals.Select(arrival => new NotificationCheck(account, cursor, arrival.Folder, arrival.Count, arrival.Preview, arrival.HasUnread, arrival.MessageIds)).ToArray();
+                return arrivals.Select(arrival => new NotificationCheck(account, cursor, arrival.Folder, arrival.MessageIds)).ToArray();
             }
         }
         catch (Exception error)

@@ -62,7 +62,9 @@ internal static class MailSearch
             while (position < input.Length && char.IsWhiteSpace(input[position])) position++;
             if (position == input.Length) break;
             string field = "";
-            int colon = input.IndexOf(':', position);
+            // "subject:" is the longest prefix. Avoid scanning and lowercasing
+            // the remaining query for every word before a later filter.
+            int colon = input.IndexOf(':', position, Math.Min("subject:".Length, input.Length - position));
             if (colon >= position)
             {
                 string candidate = input[position..colon].ToLowerInvariant();
@@ -213,10 +215,23 @@ internal static class MailSearch
 
     private static bool Contains(string value, string term) => value.Contains(term, StringComparison.OrdinalIgnoreCase);
 
-    internal static string[] MissingHeaderTerms(MailSummary mail, IEnumerable<string> terms) => terms
-        .Where(term => !new[] { mail.Subject, mail.CorrespondentName, mail.CorrespondentAddresses,
-            mail.FromAddress, mail.ToAddresses, mail.CcAddresses, mail.ReplyToAddress }
-            .Any(value => value.Contains(term, StringComparison.OrdinalIgnoreCase))).ToArray();
+    internal static string[] MissingHeaderTerms(MailSummary mail, IEnumerable<string> terms)
+    {
+        string? addresses = null;
+        List<string>? missing = null;
+        foreach (string term in terms)
+        {
+            if (Contains(mail.Subject, term) || Contains(mail.CorrespondentName, term) ||
+                Contains(mail.FromAddress, term) || Contains(mail.ToAddresses, term) ||
+                Contains(mail.CcAddresses, term) || Contains(mail.ReplyToAddress, term))
+                continue;
+            // Only phrases spanning addresses can require the combined list.
+            if (term.Contains(';') && Contains(addresses ??= mail.CorrespondentAddresses, term))
+                continue;
+            (missing ??= []).Add(term);
+        }
+        return missing?.ToArray() ?? [];
+    }
 
     internal static bool BodyMatches(string body, IEnumerable<string> terms) =>
         terms.All(term => body.Contains(term, StringComparison.OrdinalIgnoreCase));

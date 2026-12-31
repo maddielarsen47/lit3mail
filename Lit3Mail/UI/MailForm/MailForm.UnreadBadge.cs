@@ -77,8 +77,7 @@ public partial class MailForm
                 {
                     var previous = pendingMailReminders.GetValueOrDefault((check.Account, check.Folder));
                     pendingMailReminders[(check.Account, check.Folder)] = previous is not null && previous.Cursor == check.Cursor
-                        ? check with { Count = previous.Count + check.Count, Preview = check.Preview ?? previous.Preview, HasUnread = check.HasUnread || previous.HasUnread,
-                            MessageIds = (check.MessageIds ?? new HashSet<Guid>()).Concat(previous.MessageIds ?? new HashSet<Guid>()).ToHashSet() }
+                        ? check with { MessageIds = check.MessageIds.Concat(previous.MessageIds).ToHashSet() }
                         : check;
                 }
                 var ready = await PreparePendingMailRemindersAsync();
@@ -86,8 +85,7 @@ public partial class MailForm
                 {
                     foreach (var shown in ShowMailReminders(ready))
                     {
-                        if (shown.HasUnread && notifiedUnread.Record(shown.Account.Id, shown.Account.ConnectionKey(), shown.Folder,
-                            shown.MessageIds ?? (shown.Preview is { } preview ? new HashSet<Guid> { preview.MessageId } : new HashSet<Guid>())))
+                        if (notifiedUnread.Record(shown.Account.Id, shown.Account.ConnectionKey(), shown.Folder, shown.MessageIds))
                             accountsWithNewUnread.Add(shown.Account);
                         pendingMailReminders.Remove((shown.Account, shown.Folder));
                     }
@@ -144,6 +142,18 @@ public partial class MailForm
                             if (verified.TryGetValue(folder, out var remaining))
                                 notifiedUnread.Reconcile(account.Id, connection, folder, ids, remaining);
                         hasNewMail = notifiedUnread.HasUnread(account.Id, connection);
+                    }
+                    else if (mailbox is ServerMailbox inbox && database is { } store)
+                    {
+                        var arrival = await inbox.FindUnreadArrivalAsync(since, timeout.Token);
+                        hasNewMail = arrival is { } id && await Task.Run(() =>
+                            store.LoadFolderCache(account.Id, "Inbox", connection).Any(mail => mail.Id == id && !mail.Read) &&
+                            store.LoadMessageBody(account.Id, "Inbox", connection, id) is not null, timeout.Token);
+                        if (arrival is { } target && !hasNewMail && ReferenceEquals(account.Mailbox, mailbox))
+                            QueueArrivalCache(account, "Inbox", new HashSet<Guid> { target });
+                        if (hasNewMail && SelectedFolder == new FolderEntry(account, "Inbox") && string.IsNullOrWhiteSpace(search.Text))
+                            hasNewMail = messages.Rows.Cast<DataGridViewRow>().Any(row => row.Tag is MailSummary mail &&
+                                mail.Id == arrival && !mail.Read);
                     }
                     else
                         hasNewMail = await mailbox.HasUnreadArrivalsAsync(since, timeout.Token);

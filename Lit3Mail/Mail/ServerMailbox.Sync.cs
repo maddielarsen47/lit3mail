@@ -20,7 +20,7 @@ internal sealed partial class ServerMailbox
 
     private async Task<IReadOnlyList<MailSummary>> ListIncrementallyAsync(string folder, CancellationToken token,
         Action<IReadOnlyList<MailSummary>>? publishBatch, int? limit, Guid? prioritizedMessage, Action<bool>? summaryLoadingChanged,
-        Action<int>? summaryProgress)
+        Action<int>? summaryProgress, ArrivalDownloads? downloads, Action? syncProgress)
     {
         var state = folderSyncs.GetOrAdd(folder, _ => new FolderSync());
         await state.Gate.WaitAsync(token);
@@ -28,6 +28,7 @@ internal sealed partial class ServerMailbox
         {
             using var client = CreateImapClient();
             await ConnectAsync(client, incoming, token);
+            syncProgress?.Invoke();
             bool quick = false;
             if (state.ModSeq > 0 && client.Capabilities.HasFlag(ImapCapabilities.QuickResync))
             {
@@ -70,10 +71,12 @@ internal sealed partial class ServerMailbox
                 else
                     await remote.OpenAsync(FolderAccess.ReadOnly, token);
 
+                syncProgress?.Invoke();
                 bool sameValidity = state.Validity == remote.UidValidity;
                 // Capture the checkpoint before FETCH: later changes are picked up next time.
                 ulong checkpoint = remote.Supports(FolderFeature.ModSequences) ? remote.HighestModSeq : 0;
                 var live = (await remote.SearchAsync(SearchQuery.All, token)).ToHashSet();
+                syncProgress?.Invoke();
                 ReconcileSyncMembership(merged, live, sameValidity);
 
                 var existing = live.Where(merged.ContainsKey).OrderBy(uid => uid.Id).ToArray();
@@ -86,20 +89,34 @@ internal sealed partial class ServerMailbox
                     foreach (var batch in existing.Chunk(500))
                     {
                         var updates = await remote.FetchAsync(batch, flags, token);
+                        syncProgress?.Invoke();
                         foreach (var update in updates)
                             if (update.Flags is { } value && merged.TryGetValue(update.UniqueId, out var summary))
                                 merged[update.UniqueId] = WithFlags(summary, value, update.Keywords);
                     }
                 }
 
-                if (publishBatch is not null && merged.Count > 0)
-                    publishBatch(SelectSyncMessages(merged, limit));
+                var newest = live.OrderByDescending(uid => uid.Id).Take(limit ?? int.MaxValue).ToArray();
+                if (downloads is not null)
+                    await Task.Run(() => downloads.Begin(newest.Take(LocalDatabase.FolderCacheLimit)
+                        .Select(uid => MessageIdFor(remote, uid))), token);
+                async Task PrepareAsync(IReadOnlyList<MailSummary> batch)
+                {
+                    if (downloads is { HasPending: true })
+                        await Task.Run(() => downloads.PrepareAsync(batch, remote), token);
+                }
+                if ((publishBatch is not null || downloads is { HasPending: true }) && merged.Count > 0)
+                {
+                    var existingBatch = SelectSyncMessages(merged, limit);
+                    await PrepareAsync(existingBatch);
+                    publishBatch?.Invoke(existingBatch);
+                }
                 var request = new FetchRequest(MessageSummaryItems.UniqueId | MessageSummaryItems.Envelope |
                     MessageSummaryItems.Flags | MessageSummaryItems.InternalDate | MessageSummaryItems.BodyStructure | MessageSummaryItems.Size,
                     MessageProtocolDetails.HeaderNames);
-                var missing = live.OrderByDescending(uid => uid.Id).Take(limit ?? int.MaxValue)
+                var missing = newest
                     .Where(uid => !merged.TryGetValue(uid, out var cached) || cached.Contacts is null || cached.Protocols is null).ToArray();
-                var remember = live.OrderByDescending(uid => uid.Id).Take(LocalDatabase.FolderCacheLimit).ToHashSet();
+                var remember = newest.Take(LocalDatabase.FolderCacheLimit).ToHashSet();
                 if (missing.Length > 0)
                 {
                     summaryProgress?.Invoke(merged.Count);
@@ -118,6 +135,7 @@ internal sealed partial class ServerMailbox
                     foreach (var batch in batches)
                     {
                         var fetched = await remote.FetchAsync(batch, request, token);
+                        syncProgress?.Invoke();
                         var loaded = new List<MailSummary>();
                         foreach (var item in fetched)
                         {
@@ -132,6 +150,7 @@ internal sealed partial class ServerMailbox
                         state.Validity = remote.UidValidity;
                         state.ModSeq = 0; // A retry must reconcile flags before reusing these summaries.
                         state.Messages = merged; // Gate protects the same dictionary through subsequent batches.
+                        await PrepareAsync(loaded);
                         summaryLoadingChanged?.Invoke(true); // Receiving a batch resets the inactivity deadline.
                         summaryProgress?.Invoke(merged.Count);
                         if (publishBatch is not null && loaded.Count > 0)

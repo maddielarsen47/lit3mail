@@ -35,7 +35,7 @@ public partial class MailForm
     private readonly MailBodyEditor composeBody = new()
     {
         AccessibleName = "Message", Dock = DockStyle.Fill, Multiline = true, AcceptsTab = false,
-        ScrollBars = RichTextBoxScrollBars.Vertical, HideSelection = false, DetectUrls = false,
+        ScrollBars = RichTextBoxScrollBars.Vertical, HideSelection = false, DetectUrls = true,
         Font = new Font("Segoe UI", 12), ForeColor = Color.Black, BackColor = Color.White, BulletIndent = 16
     };
     private readonly FlowLayoutPanel composeFormatting = new()
@@ -55,7 +55,7 @@ public partial class MailForm
     private readonly List<Button> discardQuoteButtons = [];
     private readonly PaddedMailBody composeQuoteFallback = new()
     {
-        Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = RichTextBoxScrollBars.Vertical, DetectUrls = false,
+        Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = RichTextBoxScrollBars.Vertical, DetectUrls = true,
         AccessibleName = "Original message", BorderStyle = BorderStyle.None
     };
     private readonly Button showComposeQuoteImages = new()
@@ -132,6 +132,16 @@ public partial class MailForm
         Controls.Add(composePage);
         composeSubject.TextChanged += (_, _) => UpdateComposeWindowTitle();
 
+        composeBody.LinkClicked += (_, e) =>
+        {
+            if (ModifierKeys != Keys.Control || e.LinkStart < 0) return;
+            int start = composeBody.SelectionStart, length = composeBody.SelectionLength;
+            composeBody.Select(e.LinkStart, 0);
+            var link = composeBody.SelectLink();
+            composeBody.Select(start, length);
+            if (link is { } clicked && MailBodyEditor.LinkTarget(clicked.Target) is { } address)
+                HtmlMailPreview.OpenClickedLink(composeBody, address, true, OpenMailto);
+        };
         composeBody.TextChanged += (_, _) =>
         {
             if (composeSession.UpdatingBody)
@@ -1129,7 +1139,12 @@ public partial class MailForm
         {
             if (await ChooseLocalDraftAsync(database) is not { } id)
                 return;
-            if (sendingSessions.Any(session => session.EditingLocalDraft == id))
+            if (LocalDraftEditor(id) is { } editorWindow)
+            {
+                editorWindow.FocusComposeWindow();
+                return;
+            }
+            if (LocalDraftSending(id))
             {
                 ThemedPopup.Show(this, "This draft is currently being sent.", Text);
                 return;
@@ -1406,6 +1421,8 @@ public partial class MailForm
             () => composeBody.ToggleFormat(MailBodyEditor.Format.Italic));
         AddFormattingButton("U", "Underline", FontStyle.Underline, () => composeBody.HasFormat(MailBodyEditor.Format.Underline),
             () => composeBody.ToggleFormat(MailBodyEditor.Format.Underline));
+        AddFormattingAction("Link", "Insert or edit link (Ctrl+K)", composeBody.EditLink);
+        AddFormattingAction("Unlink", "Remove link (Ctrl+Shift+K)", composeBody.RemoveLink);
         AddFormattingButton("", "Bullets", FontStyle.Regular, () => composeBody.SelectionBullet,
             () => composeBody.SelectionBullet = !composeBody.SelectionBullet, ToolbarIcon.BulletedList);
         AddFormattingButton("", "Numbered list", FontStyle.Regular, composeBody.HasNumberedList,
@@ -1814,6 +1831,7 @@ public partial class MailForm
             {
                 Dock = DockStyle.Fill, Visible = false, AccessibleName = "Original HTML message"
             };
+            composeQuotePreview.OpenMailtoRequested += OpenMailto;
             composeQuotePreview.PreviewPointerPressed += (_, _) => CloseMoveMenu();
             composeQuotePreview.ApplyScrollbarTheme(darkTitleBar);
             composeQuoteHost.Controls.Add(composeQuotePreview);

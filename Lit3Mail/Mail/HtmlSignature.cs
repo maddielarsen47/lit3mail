@@ -288,7 +288,7 @@ internal static class HtmlSignature
         }
     }
 
-    private static void AppendEscaped(StringBuilder output, string text)
+    internal static void AppendEscaped(StringBuilder output, string text)
     {
         foreach (char character in text)
         {

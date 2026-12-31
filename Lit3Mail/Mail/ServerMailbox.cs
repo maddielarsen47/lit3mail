@@ -34,6 +34,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
 
     private readonly BoundedCache<Guid, (string Folder, uint Validity, UniqueId Uid)> messages = new(20_000);
     private readonly SemaphoreSlim flagUpdateGate = new(1, 1);
+    internal SemaphoreSlim ArrivalGate { get; } = new(1, 1);
     private readonly Dictionary<Guid, PreviewStructure> previewStructures = new();
     internal readonly BoundedCache<(Guid Message, string Part), (int Size, List<MailAttachmentInfo> Files)> UnpackedParts = new(16);
     private readonly Queue<Guid> previewStructureOrder = new();
@@ -49,6 +50,13 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
         {
             await client.ConnectAsync(endpoint.Host, endpoint.Port,
                 endpoint.StartTls ? SecureSocketOptions.StartTls : SecureSocketOptions.SslOnConnect, token);
+        }
+        // MailKit can wrap cancellation of a pending TLS read as a handshake failure.
+        // Keep it on the same path as cancellation during the initial connection.
+        catch (SslHandshakeException error) when (error.GetBaseException() is OperationCanceledException)
+        {
+            token.ThrowIfCancellationRequested();
+            throw new TimeoutException("The mail server connection timed out.", error);
         }
         catch (OperationCanceledException error) when (!token.IsCancellationRequested)
         {
@@ -176,16 +184,17 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
     }
 
     internal readonly record struct FolderPosition(uint Validity, uint NextUid, DateTimeOffset CheckedAt);
-    internal sealed record ArrivalPreview(Guid MessageId, DateTimeOffset ArrivalTime, string? Subject, string? Text);
-
-    internal sealed record FolderArrival(string Folder, int Count, ArrivalPreview? Preview, bool HasUnread, IReadOnlySet<Guid> MessageIds);
+    internal sealed record FolderArrival(string Folder, IReadOnlySet<Guid> MessageIds);
 
     public async Task<(Dictionary<string, FolderPosition> Positions, IReadOnlyList<FolderArrival> Arrivals)> CheckFolderArrivalsAsync(
         IReadOnlyDictionary<string, FolderPosition> previous, DateTimeOffset? notifyAfter, CancellationToken token)
     {
         using var client = CreateImapClient();
         await ConnectAsync(client, incoming, token);
-        var listed = await ListPersonalFoldersAsync(client, StatusItems.None, token);
+        bool listStatus = client.Capabilities.HasFlag(ImapCapabilities.ListStatus);
+        var listed = await ListPersonalFoldersAsync(client,
+            listStatus ? StatusItems.UidValidity | StatusItems.UidNext : StatusItems.None, token);
+        var listedNames = listed.Select(item => item.FullName).ToHashSet(StringComparer.Ordinal);
         var standard = await FindFoldersAsync(client, token, listedFolders: listed);
         var positions = new Dictionary<string, FolderPosition>();
         var arrivals = new List<FolderArrival>();
@@ -202,11 +211,12 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
             string name = standard.FirstOrDefault(pair => pair.Value.FullName == folder.FullName).Key
                 ?? (SupportsGmailLabels(client) ? GmailLabelPrefix + folder.FullName : folder.FullName);
             FolderPosition? old = previous.TryGetValue(name, out var position) ? position : null;
-            var result = await CheckFolderArrivalsAsync(folder, old, notifyAfter, token);
+            var result = await CheckFolderArrivalsAsync(folder, old, notifyAfter, token,
+                listStatus && listedNames.Contains(folder.FullName) && folder.UidValidity != 0 && folder.UidNext is { IsValid: true });
             if (result.Position is { } current)
                 positions[name] = current;
-            if (result.Arrivals > 0)
-                arrivals.Add(new(name, result.Arrivals, result.Preview, result.HasUnread, result.MessageIds));
+            if (result.MessageIds.Count > 0)
+                arrivals.Add(new(name, result.MessageIds));
         }
         return (positions, arrivals);
     }
@@ -216,76 +226,38 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
             FolderAttributes.Sent | FolderAttributes.All | FolderAttributes.Important | FolderAttributes.Flagged)) == 0 &&
         MailFolders.AllowsArrivalReminder(name) && !IsExcludedGmailLabel(name);
 
-    private async Task<(FolderPosition? Position, int Arrivals, ArrivalPreview? Preview, bool HasUnread, IReadOnlySet<Guid> MessageIds)> CheckFolderArrivalsAsync(
-        IMailFolder folder, FolderPosition? previous, DateTimeOffset? notifyAfter, CancellationToken token)
+    private async Task<(FolderPosition? Position, IReadOnlySet<Guid> MessageIds)> CheckFolderArrivalsAsync(
+        IMailFolder folder, FolderPosition? previous, DateTimeOffset? notifyAfter, CancellationToken token, bool hasStatus)
     {
         var checkedAt = DateTimeOffset.FromUnixTimeSeconds(DateTimeOffset.UtcNow.ToUnixTimeSeconds());
-        await folder.StatusAsync(StatusItems.UidValidity | StatusItems.UidNext, token);
+        if (!hasStatus)
+            await folder.StatusAsync(StatusItems.UidValidity | StatusItems.UidNext, token);
         if (folder.UidNext is not { IsValid: true } next || folder.UidValidity == 0)
-            return (previous, 0, null, false, new HashSet<Guid>());
+            return (previous, new HashSet<Guid>());
 
         var current = new FolderPosition(folder.UidValidity, next.Id, checkedAt);
         if (notifyAfter is not { } since || previous is not { } old ||
             old.Validity != current.Validity || old.NextUid >= current.NextUid)
-            return (current, 0, null, false, new HashSet<Guid>());
+            return (current, new HashSet<Guid>());
 
         await folder.OpenAsync(FolderAccess.ReadOnly, token);
         if (folder.UidValidity != current.Validity)
-            return (null, 0, null, false, new HashSet<Guid>());
+            return (null, new HashSet<Guid>());
         var range = new UniqueIdRange(new UniqueId(old.NextUid), new UniqueId(current.NextUid - 1));
         var earliestArrival = since > old.CheckedAt ? since : old.CheckedAt;
         var candidates = await folder.SearchAsync(SearchQuery.Uids(range).And(SearchQuery.NotDraft).And(SearchQuery.NotSeen)
             .And(SearchQuery.DeliveredAfter(earliestArrival.UtcDateTime.Date.AddDays(-1))), token);
-        var arrivals = new List<UniqueId>();
-        bool hasUnread = false;
+        var arrivals = new HashSet<Guid>();
         foreach (var batch in candidates.Chunk(100))
         {
             var summaries = await folder.FetchAsync(batch, MessageSummaryItems.UniqueId | MessageSummaryItems.InternalDate | MessageSummaryItems.Flags, token);
             // A move can assign a new UID while retaining the original delivery time.
             var recent = summaries.Where(item => item.InternalDate >= earliestArrival && item.Flags is { } flags &&
                 (flags & (MessageFlags.Seen | MessageFlags.Draft)) == 0).ToArray();
-            arrivals.AddRange(recent.Select(item => item.UniqueId));
-            hasUnread |= recent.Any(item => item.Flags is { } flags && !flags.HasFlag(MessageFlags.Seen));
+            foreach (var item in recent)
+                arrivals.Add(RegisterMessage(folder, item.UniqueId));
         }
-        var preview = arrivals.Count == 0 ? null : await ReadArrivalPreviewAsync(folder, arrivals.Max(), token)
-            ?? new ArrivalPreview(RegisterMessage(folder, arrivals.Max()), checkedAt, null, null);
-        return (current, arrivals.Count, preview, hasUnread, arrivals.Select(uid => RegisterMessage(folder, uid)).ToHashSet());
-    }
-
-    private async Task<ArrivalPreview?> ReadArrivalPreviewAsync(
-        IMailFolder folder, UniqueId uid, CancellationToken token)
-    {
-        const int maxSnippetBytes = 8192;
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-        timeout.CancelAfter(TimeSpan.FromSeconds(2));
-        IMessageSummary? summary = null;
-        Guid messageId = RegisterMessage(folder, uid);
-        try
-        {
-            var items = MessageSummaryItems.Envelope | MessageSummaryItems.InternalDate | MessageSummaryItems.BodyStructure;
-            summary = (await folder.FetchAsync([uid], items, timeout.Token)).FirstOrDefault();
-            if (summary is null)
-                return null;
-
-            string text = ReadReminderText(await ReadSnippetAsync(summary.TextBody));
-            if (string.IsNullOrWhiteSpace(text))
-                text = ReadReminderText(await ReadSnippetAsync(summary.HtmlBody));
-            return new(messageId, summary.InternalDate ?? DateTimeOffset.MinValue, summary.Envelope?.Subject, text);
-        }
-        catch (Exception error) when (error is IOException or CommandException or ProtocolException or
-            InvalidOperationException or OperationCanceledException or FormatException or ArgumentException)
-        {
-            // A missing excerpt must not prevent the arrival notification.
-            return summary is null ? null : new(messageId, summary.InternalDate ?? DateTimeOffset.MinValue, summary.Envelope?.Subject, null);
-        }
-
-        async Task<string?> ReadSnippetAsync(BodyPartText? part)
-        {
-            if (part is null || part.IsAttachment)
-                return null;
-            using var stream = await folder.GetStreamAsync(uid, PreviewSection(part), 0, maxSnippetBytes, timeout.Token);
-            return DecodePreviewText(part, stream);
-        }
+        return (current, arrivals);
     }
 
     internal async Task<IReadOnlyDictionary<string, IReadOnlySet<Guid>>> FindUnreadNotifiedMessagesAsync(
@@ -311,14 +283,17 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
         return result;
     }
 
-    public async Task<bool> HasUnreadArrivalsAsync(DateTimeOffset since, CancellationToken token)
+    public async Task<bool> HasUnreadArrivalsAsync(DateTimeOffset since, CancellationToken token) =>
+        await FindUnreadArrivalAsync(since, token) is not null;
+
+    internal async Task<Guid?> FindUnreadArrivalAsync(DateTimeOffset since, CancellationToken token)
     {
         using var client = CreateImapClient();
         await ConnectAsync(client, incoming, token);
         var folder = client.Inbox;
         await folder.OpenAsync(FolderAccess.ReadOnly, token);
         if (folder.Count == 0)
-            return false;
+            return null;
 
         // IMAP SINCE compares calendar dates. Include the previous day for server time zones,
         // then compare each message's actual arrival timestamp to the focus time.
@@ -327,12 +302,13 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
         var matches = await folder.SearchAsync(criteria, token);
         foreach (var uids in matches.OrderByDescending(uid => uid.Id).Chunk(50))
         {
-            var summaries = await folder.FetchAsync(uids, MessageSummaryItems.InternalDate | MessageSummaryItems.Flags, token);
-            if (summaries.Any(summary => summary.InternalDate >= since &&
-                summary.Flags is { } flags && (flags & (MessageFlags.Seen | MessageFlags.Draft)) == 0))
-                return true;
+            var summaries = await folder.FetchAsync(uids, MessageSummaryItems.UniqueId | MessageSummaryItems.InternalDate | MessageSummaryItems.Flags, token);
+            var arrival = summaries.LastOrDefault(summary => summary.InternalDate >= since &&
+                summary.Flags is { } flags && (flags & (MessageFlags.Seen | MessageFlags.Draft)) == 0);
+            if (arrival is not null)
+                return RegisterMessage(folder, arrival.UniqueId);
         }
-        return false;
+        return null;
     }
 
     public Task<IReadOnlyList<MailSummary>> ListAsync(string folder, string query, CancellationToken token) =>
@@ -341,13 +317,14 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
     public async Task<IReadOnlyList<MailSummary>> ListAsync(string folder, string query, CancellationToken token,
         Action<IReadOnlyList<MailSummary>>? publishBatch, int? limit = null, Guid? prioritizedMessage = null,
         Task<IReadOnlyList<MailSummary>>? cachedSearchMatches = null, Action<bool>? summaryLoadingChanged = null,
-        Action<int>? summaryProgress = null)
+        Action<int>? summaryProgress = null, ArrivalDownloads? downloads = null, Action? syncProgress = null)
     {
         var parsed = MailSearch.Parse(query);
         if (!parsed.Valid)
             return [];
         if (parsed.IsEmpty)
-            return await ListIncrementallyAsync(folder, token, publishBatch, limit, prioritizedMessage, summaryLoadingChanged, summaryProgress);
+            return await ListIncrementallyAsync(folder, token, publishBatch, limit, prioritizedMessage,
+                summaryLoadingChanged, summaryProgress, downloads, syncProgress);
 
         // Large search sections use the same temporary-file backing as attachments.
         using var client = imapClientFactory?.Invoke() ?? new AttachmentImapClient();
@@ -492,7 +469,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
         var remaining = terms.ToHashSet(StringComparer.OrdinalIgnoreCase);
         int overlap = terms.Max(term => term.Length) - 1;
         string tail = "";
-        foreach (var chunk in html ? HtmlTextChunks(reader, false, token) : PlainTextChunks())
+        foreach (var chunk in html ? HtmlTextChunks(reader, token) : PlainTextChunks())
         {
             token.ThrowIfCancellationRequested();
             string window = tail + chunk;
@@ -682,6 +659,21 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
         if (folder.UidValidity != message.Validity)
             throw new InvalidOperationException("The server rebuilt this folder. Refresh it and try again.");
         return (folder, message.Uid);
+    }
+
+    internal async Task<string> LoadBodyExcerptAsync(Guid id, CancellationToken token)
+    {
+        using var client = CreateImapClient();
+        var (folder, uid) = await OpenMessageFolderAsync(client, id, FolderAccess.ReadOnly, token).ConfigureAwait(false);
+        var structure = await GetPreviewStructureAsync(folder, uid, id, token);
+        var part = structure.Text is { IsAttachment: false } plain ? plain : structure.Html;
+        if (part is null || part.IsAttachment)
+            return "";
+
+        // A hover should never fetch inline images or an entire large message.
+        using var stream = await folder.GetStreamAsync(uid, PreviewSection(part), 0, 32768, token);
+        string text = DecodePreviewText(part, stream);
+        return part.IsHtml ? ReadHtmlAsText(text) : text;
     }
 
     public async Task<MailContent> LoadContentAsync(Guid id, CancellationToken token)
@@ -926,13 +918,14 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
     private volatile Dictionary<Guid, TaskCompletionSource<MailContent?>>? activeBatch;
 
     public async IAsyncEnumerable<(Guid Id, MailContent Content)> PrefetchContentsAsync(
-        IReadOnlyList<Guid> ids, [EnumeratorCancellation] CancellationToken token)
+        IReadOnlyList<Guid> ids, [EnumeratorCancellation] CancellationToken token,
+        bool includeOversized = false, IMailFolder? opened = null)
     {
         if (ids.Count == 0)
             yield break;
 
-        using var client = CreateImapClient();
-        var (folder, _) = await OpenMessageFolderAsync(client, ids[0], FolderAccess.ReadOnly, token);
+        using var client = opened is null ? CreateImapClient() : null;
+        var folder = opened ?? (await OpenMessageFolderAsync(client!, ids[0], FolderAccess.ReadOnly, token)).Item1;
         var known = new Dictionary<UniqueId, Guid>();
         foreach (Guid id in ids)
         {
@@ -1029,7 +1022,7 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
                 MailContent content;
                 try { content = await download; }
                 catch (MessageNotFoundException) { continue; }
-                if (!content.PreviewTooLarge)
+                if (includeOversized || !content.PreviewTooLarge)
                     yield return (id, content);
             }
             finally { activeDownload = null; }
@@ -1094,22 +1087,22 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
         }
 
         if (text.Contains('<'))
-            text = ReadHtmlAsText(text, stripNonVisibleContent: true);
+            text = ReadHtmlAsText(text);
 
         // A byte-limited excerpt can end mid-tag or contain a bare stylesheet.
         return Regex.IsMatch(text, @"<\s*(?:[!/?]|[a-z][\w:-]*(?=\s|[/>]|$))|&(?:lt|#0*60|#x0*3c);|/\*|@(?:media|font-face|import|supports)\b|\{\s*[-\w]+\s*:",
             RegexOptions.IgnoreCase | RegexOptions.CultureInvariant) ? "" : text;
     }
 
-    private static string ReadHtmlAsText(string html, bool stripNonVisibleContent = false)
+    internal static string ReadHtmlAsText(string html)
     {
         using var reader = new StringReader(html);
-        return string.Concat(HtmlTextChunks(reader, stripNonVisibleContent, CancellationToken.None)).Trim();
+        return string.Concat(HtmlTextChunks(reader, CancellationToken.None)).Trim();
     }
 
-    private static IEnumerable<string> HtmlTextChunks(TextReader reader, bool stripNonVisibleContent, CancellationToken token)
+    private static IEnumerable<string> HtmlTextChunks(TextReader reader, CancellationToken token)
     {
-        var tokenizer = new HtmlTokenizer(reader);
+        var tokenizer = new HtmlTokenizer(reader) { DecodeCharacterReferences = true };
         string? hiddenTag = null;
         while (tokenizer.ReadNextToken(out var part))
         {
@@ -1121,8 +1114,10 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
                     hiddenTag = null;
                 continue;
             }
-            if (stripNonVisibleContent && part is HtmlTagToken { IsEndTag: false, IsEmptyElement: false } open &&
-                open.Name.ToLowerInvariant() is "head" or "style" or "script" or "title" or "template" or "noscript" or "xml")
+            // Skip individual metadata elements. HTML allows the closing head tag
+            // to be omitted, so waiting for it can discard the entire message.
+            if (part is HtmlTagToken { IsEndTag: false, IsEmptyElement: false } open &&
+                open.Name.ToLowerInvariant() is "style" or "script" or "title" or "template" or "noscript" or "xml")
             {
                 hiddenTag = open.Name;
                 continue;
@@ -1206,6 +1201,10 @@ internal sealed partial class ServerMailbox(MailEndpoint incoming, MailEndpoint 
     private static bool IsTemporaryFlagFailure(Exception error) => error switch
     {
         AuthenticationException or SslHandshakeException => false,
+        // Gmail sometimes rejects STORE with this server error on a live connection.
+        // Other NO responses can indicate permanent failures such as denied access.
+        ImapCommandException command => command.Response == ImapCommandResponse.No &&
+            string.Equals(command.ResponseText?.Trim(), "System Error (Failure)", StringComparison.OrdinalIgnoreCase),
         IOException or System.Net.Sockets.SocketException or TimeoutException or
             ProtocolException or ServiceNotConnectedException => true,
         // MailKit can report its own connection timeout as cancellation.

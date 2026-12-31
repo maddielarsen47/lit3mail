@@ -12,13 +12,62 @@ public partial class MailForm
     private CancellationTokenSource? activeCacheCancellation;
     private bool processingCache;
     private readonly HashSet<(ServerMailbox Mailbox, string Folder)> listRefreshRetries = [];
+    private readonly Dictionary<(ServerMailbox Mailbox, string Folder), FolderCount> pendingFolderCounts = [];
 
     private bool NeedsFolderListRetry(MailAccount account, string folder) =>
         account.Mailbox is ServerMailbox mailbox && listRefreshRetries.Contains((mailbox, folder));
 
+    // STATUS is a hint. Keep the published count until the matching list
+    // and its new previews have committed to the cache.
+    private FolderCount StageFolderCount(MailAccount account, string folder, FolderCount reported)
+    {
+        if (account.Mailbox is not ServerMailbox mailbox || database is null || !reported.HasCounts)
+            return reported;
+        var previous = account.Counts.GetValueOrDefault(folder);
+        if (previous == reported)
+        {
+            pendingFolderCounts.Remove((mailbox, folder));
+            return reported;
+        }
+        if (pendingFolderCounts.GetValueOrDefault((mailbox, folder)) != reported)
+            pendingFolderCounts[(mailbox, folder)] = reported;
+        return previous is null ? new(0, 0, reported.LabelName, false) : previous with { LabelName = reported.LabelName };
+    }
+
+    private void PublishReadyCount(CacheWork work, IReadOnlyList<MailSummary> summaries, FolderCount? expected)
+    {
+        var key = (work.Mailbox, work.Folder);
+        if (!pendingFolderCounts.TryGetValue(key, out var reported)) return;
+        if (!ReferenceEquals(expected, reported))
+        {
+            // A second STATUS arrived during this load. Its messages may not
+            // be in this snapshot, even if the folder is at the cache limit.
+            cacheQueue.AddFirst(work with { Summaries = null });
+            return;
+        }
+        pendingFolderCounts.Remove(key);
+        var entry = new FolderEntry(work.Account, work.Folder);
+        if (SelectedFolder == entry && string.IsNullOrWhiteSpace(search.Text))
+        {
+            var rows = summaries.AsEnumerable();
+            if (summaries.Count == LocalDatabase.FolderCacheLimit)
+                rows = rows.Concat(messages.Rows.Cast<DataGridViewRow>().Select(row => (MailSummary)row.Tag!))
+                    .DistinctBy(mail => mail.Id);
+            RenderFolder(rows.ToArray(), SelectedMessage);
+        }
+        bool complete = summaries.Count < LocalDatabase.FolderCacheLimit;
+        int total = complete ? summaries.Count : reported.Total;
+        int unread = complete ? summaries.Count(mail => !mail.Read) + PendingUnreadDelta(work.Account, work.Folder) : reported.Unread;
+        SetFolderCount(work.Account, work.Folder, unread, total, listIsCurrent: true);
+        _ = SavePublishedCountsAsync(work.Account);
+    }
+
     private void QueueFolderListRefresh(MailAccount account, string folder)
     {
         if (backgroundShutdown || database is null || IsDisposed || account.Mailbox is not ServerMailbox mailbox)
+            return;
+        if (activeCacheWork is { ListOnly: true } active && active.Mailbox == mailbox && active.Folder == folder &&
+            activeCacheCancellation?.IsCancellationRequested == false)
             return;
         var node = FindQueuedCacheWork(mailbox, folder, listOnly: true);
         if (node is not null)
@@ -159,10 +208,15 @@ public partial class MailForm
                         catch (Exception) when (!cancellation.IsCancellationRequested) { }
                     }
                     cancellation.Token.ThrowIfCancellationRequested();
+                    var expected = pendingFolderCounts.GetValueOrDefault((work.Mailbox, work.Folder));
                     var summaries = await Task.Run(() => CacheFolderAsync(database, work, cancellation.Token), cancellation.Token);
+                    cancellation.Token.ThrowIfCancellationRequested();
+                    if (!accounts.Contains(work.Account) || !ReferenceEquals(work.Account.Mailbox, work.Mailbox))
+                        continue;
                     if (work.ListOnly)
                     {
                         listRefreshRetries.Remove((work.Mailbox, work.Folder));
+                        PublishReadyCount(work, summaries, expected);
                         var bodyWork = FindQueuedCacheWork(work.Mailbox, work.Folder);
                         if (bodyWork is not null)
                             bodyWork.Value = bodyWork.Value with { Summaries = summaries };
@@ -198,7 +252,8 @@ public partial class MailForm
         if (summaries is null)
         {
             string? revision = database.GetFolderCacheRevision(account, work.Folder);
-            summaries = await work.Mailbox.ListAsync(work.Folder, "", token, null, LocalDatabase.FolderCacheLimit);
+            summaries = await work.Mailbox.ListAsync(work.Folder, "", token, null, LocalDatabase.FolderCacheLimit,
+                downloads: new ArrivalDownloads(database, account, work.Folder, work.ConnectionKey, work.Mailbox, token, work.Arrivals));
             token.ThrowIfCancellationRequested();
             bool saved = database.SaveFolderCache(account, work.Folder, work.ConnectionKey, summaries,
                 onlyIfUnchanged: true, expectedRevision: revision);
@@ -249,6 +304,8 @@ public partial class MailForm
 
     private void CancelBackgroundCache(MailAccount account)
     {
+        foreach (var key in pendingFolderCounts.Keys.Where(key => key.Mailbox == account.Mailbox).ToArray())
+            pendingFolderCounts.Remove(key);
         listRefreshRetries.RemoveWhere(item => ReferenceEquals(item.Mailbox, account.Mailbox));
         if (account.Mailbox is ServerMailbox mailbox)
             scheduledMailboxes.Remove(mailbox);

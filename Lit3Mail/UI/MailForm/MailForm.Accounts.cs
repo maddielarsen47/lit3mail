@@ -281,6 +281,7 @@ public partial class MailForm
                 pair.Value.Total != previous.Total || pair.Value.Unread != previous.Unread ||
                 NeedsFolderListRetry(account, pair.Key)))
             .Select(pair => pair.Key).ToArray();
+        counts = counts.ToDictionary(pair => pair.Key, pair => StageFolderCount(account, pair.Key, pair.Value));
         bool labelsChanged = !LabelFolders(account.Counts).Select(item => item.Key)
             .SequenceEqual(LabelFolders(counts).Select(item => item.Key));
         account.Counts = counts;
@@ -624,7 +625,7 @@ public partial class MailForm
         var installedLocation = new TextBox
         {
             ReadOnly = true, AccessibleName = "Installed location",
-            Text = Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory)
+            Text = ReleaseUpdate.InstallDirectory
         };
         AddSettingsRow(fields, "Installed location", CreateTextField(installedLocation));
 
@@ -755,16 +756,25 @@ public partial class MailForm
             }
         }
 
+        AddUpdateAndSupportRows(fields);
+    }
+
+    private void AddUpdateAndSupportRows(TableLayoutPanel fields)
+    {
+        void AddValue(string caption, string value) => AddSettingsRow(fields, caption, new SettingsTextLabel
+        {
+            AutoSize = true, Text = value, UseMnemonic = false, Padding = new Padding(0, 4, 0, 0)
+        });
+
         AddSettingsSection(fields, "Updates & support");
         var diagnostics = new Button { Text = "View / copy diagnostics...", AutoSize = true };
         diagnostics.Click += (_, _) => ShowDiagnostics();
         AddSettingsRow(fields, "Support", diagnostics);
-        string version = typeof(MailForm).Assembly.GetName().Version?.ToString(3) ?? Application.ProductVersion;
         AddSettingsRow(fields, "", checkForUpdates);
-        AddSettingsRow(fields, "App version", new SettingsTextLabel { AutoSize = true, Text = version, Padding = new Padding(0, 4, 0, 0) });
+        AddValue("App version", ReleaseUpdate.InstalledVersion.ToString());
         checkForUpdates.Click += async (_, _) => await CheckForUpdateAsync();
 
-        const string repositoryUrl = "https://github.com/maddielarsen47/lit3mail/";
+        const string repositoryUrl = ReleaseUpdate.RepositoryUrl;
         var repository = new LinkLabel { AutoSize = true, Text = repositoryUrl, UseCompatibleTextRendering = false };
         repository.LinkClicked += (_, _) =>
         {
@@ -789,6 +799,7 @@ public partial class MailForm
         AlignRepository();
         AddSettingsRow(fields, "Repository", linkHost);
         linkHost.Margin = new Padding(0, 6, 0, 4);
+        AddValue("Author:", "Maddie Larsen, 2026+");
     }
 
     private void AddAccountTab(MailAccount account)
@@ -1094,6 +1105,7 @@ public partial class MailForm
 
         void ClearConnection()
         {
+            StopInboxWatch(account);
             CancelBackgroundCache(account);
             account.ResolvedPaperclips = new(4096);
             activeKey = null;
@@ -1147,7 +1159,9 @@ public partial class MailForm
                 RestoreUsername(smtpUser, saved.OutgoingUsesEmail, saved.OutgoingUser);
                 imapStartTls.SelectedIndex = saved.IncomingStartTls ? 1 : 0;
                 smtpStartTls.SelectedIndex = saved.OutgoingStartTls ? 1 : 0;
+                StopInboxWatch(account);
                 account.Mailbox = saved.Mailbox;
+                StartInboxWatches();
                 account.ConnectionFailed = false;
                 activeKey = account.ConnectionKey();
                 sessionSignIn = resetSignIn;
@@ -1216,8 +1230,10 @@ public partial class MailForm
             }
 
             activeKey = signIn.ConnectionKey;
+            StopInboxWatch(account);
             CancelBackgroundCache(account);
             account.Mailbox = mailbox;
+            StartInboxWatches();
             account.SignIn = signIn;
             account.ConnectionFailed = false;
             sessionSignIn = signIn;
@@ -1400,6 +1416,7 @@ public partial class MailForm
             var selected = SelectedFolder;
             if (!ForgetSignIn())
                 return;
+            StopInboxWatch(account);
             CancelBackgroundCache(account);
             accounts.Remove(account);
             ((RadioButton)accountTabs.Controls[0]).Checked = true;

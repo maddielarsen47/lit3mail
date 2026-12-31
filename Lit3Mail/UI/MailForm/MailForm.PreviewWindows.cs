@@ -211,7 +211,7 @@ public partial class MailForm
         private readonly PaddedMailBody body = new()
         {
             Dock = DockStyle.Fill, ReadOnly = true, BorderStyle = BorderStyle.None,
-            DetectUrls = false, Text = "Loading mail...", AccessibleName = "Email body"
+            DetectUrls = true, Text = "Loading mail...", AccessibleName = "Email body"
         };
         private readonly Button images = new()
         {
@@ -252,6 +252,7 @@ public partial class MailForm
         {
             this.dismissMoveMenu = dismissMoveMenu;
             this.openMailto = openMailto;
+            body.OpenMailtoRequested += openMailto;
             html.OpenMailtoRequested += openMailto;
             saveEmail = () => exportEmail(this);
             html.SaveEmailRequested += async (_, _) => await saveEmail();

@@ -13,6 +13,15 @@ public partial class MailForm
 
     private int localDraftCountRequest;
 
+    // Each reply window owns its editor and its in-flight sends, but all of
+    // them save into the same local draft list.
+    private MailForm? LocalDraftEditor(Guid id) => replyEditors.FirstOrDefault(editor =>
+        editor.composeWindow is { Visible: true } && editor.composeSession.EditingLocalDraft == id);
+
+    private bool LocalDraftSending(Guid id) =>
+        sendingSessions.Any(session => session.EditingLocalDraft == id) ||
+        replyEditors.Any(editor => editor.sendingSessions.Any(session => session.EditingLocalDraft == id));
+
     private async Task RefreshLocalDraftCountAsync()
     {
         if (composeOwner is not null)
@@ -73,8 +82,13 @@ public partial class MailForm
             ThemedPopup.Show(this, "There are no drafts saved on this computer.", Text);
             return null;
         }
-        list.SelectedIndexChanged += (_, _) => open.Enabled = delete.Enabled =
-            list.SelectedItem is LocalDraftEntry entry && !sendingSessions.Any(session => session.EditingLocalDraft == entry.Id);
+        void UpdateActions()
+        {
+            var selected = list.SelectedItem as LocalDraftEntry;
+            open.Enabled = list.Enabled && selected is not null && !LocalDraftSending(selected.Id);
+            delete.Enabled = open.Enabled && LocalDraftEditor(selected!.Id) is null;
+        }
+        list.SelectedIndexChanged += (_, _) => UpdateActions();
         list.DoubleClick += (_, _) =>
         {
             if (open.Enabled && list.SelectedItem is LocalDraftEntry)
@@ -82,7 +96,8 @@ public partial class MailForm
         };
         delete.Click += async (_, _) =>
         {
-            if (list.SelectedItem is not LocalDraftEntry draft ||
+            if (list.SelectedItem is not LocalDraftEntry draft || LocalDraftSending(draft.Id) ||
+                LocalDraftEditor(draft.Id) is not null ||
                 ThemedPopup.Show(picker, "Delete this local draft?", picker.Text, MessageBoxButtons.YesNo,
                     MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
                 return;
@@ -109,7 +124,7 @@ public partial class MailForm
                 if (!picker.IsDisposed)
                 {
                     list.Enabled = true;
-                    open.Enabled = delete.Enabled = list.SelectedItem is LocalDraftEntry;
+                    UpdateActions();
                 }
             }
         };

@@ -36,6 +36,11 @@ internal static partial class Program
             catch (IOException) { return 10; }
         }
 
+        if (args is ["--links"])
+        {
+            CheckLinks();
+            return 0;
+        }
         string root = Directory.CreateTempSubdirectory("Lit3Mail-checks-").FullName;
         try
         {
@@ -179,6 +184,8 @@ internal static partial class Program
             }
             if (args is ["--refresh-check"])
             {
+                CheckFocusDuringHandshake(root);
+                CheckArrivalTiming(Path.Combine(root, "arrivals"));
                 Task.Run(CheckRefreshDeadline).GetAwaiter().GetResult();
                 CheckManualRefresh(Path.Combine(root, "refresh"));
                 CheckManualRefresh(Path.Combine(root, "startup-refresh"), startup: true);
@@ -224,6 +231,7 @@ internal static partial class Program
             CheckMessageRemovalRecovery().GetAwaiter().GetResult();
             CheckDraftSaveRecovery().GetAwaiter().GetResult();
             CheckSentCopyRecovery().GetAwaiter().GetResult();
+            CheckLinks();
             CheckExactSearch();
             Task.Run(CheckExportFormats).GetAwaiter().GetResult();
             CheckExportSelection(Path.Combine(root, "export-selection"));
@@ -247,6 +255,8 @@ internal static partial class Program
             CheckRepeatedMailChecks(Path.Combine(root, "repeated-refresh"));
             Task.Run(CheckAccountConcurrency).GetAwaiter().GetResult();
             CheckCache();
+            CheckFocusDuringHandshake(root);
+            CheckArrivalTiming(Path.Combine(root, "arrivals"));
             CheckWindowChrome();
             CheckPlainTextPadding();
             CheckDatabase(Path.Combine(root, "database"));
@@ -1005,6 +1015,25 @@ internal static partial class Program
             "Evicted previews skip background downloads while remaining refreshable on demand");
         store.SaveMessageBody(account, "Sent", "search", exact.Id, opened, completePreview: true);
         store.RememberUnpackedFiles(account, "Sent", "search", exact.Id);
+        Check(store.LoadBodyExcerpt(account, "Sent", "search", exact.Id) == "Opened" &&
+            store.LoadBodyExcerpt(account, "Inbox", "search", exact.Id) is null &&
+            store.LoadBodyExcerpt(account, "Sent", "old-key", exact.Id) is null &&
+            store.LoadBodyExcerpt(other.Id, "Sent", "search", exact.Id) is null,
+            "Hover previews use only the matching account, folder and connection");
+        Check(MailForm.SearchExcerpt("  Hi\r\n\tAlex & Sam  ") == "Hi Alex & Sam" &&
+            MailForm.SearchExcerpt(" \r\n ") == "", "Search previews collapse whitespace and preserve short messages");
+        string prefix = new string('x', 490);
+        string imports = string.Concat(Enumerable.Repeat("@import url('https://example.org/fonts.css');\n", 120));
+        Check(MailForm.SearchExcerpt(imports + "/* layout */ body { margin:0 } @media screen { .card { width:100% } } Hello Sam") == "Hello Sam" &&
+            MailForm.SearchExcerpt("@IMPORT \"fonts.css\"; @font-face { font-family:Test; }") == "" &&
+            MailForm.SearchExcerpt("@import url('https://example.org/incomplete") == "",
+            "Search previews skip long CSS prefixes and suppress stylesheet-only excerpts");
+        Check(MailForm.SearchExcerpt("<html><head><style>@import url('font');</style></head><body><p>Tea &amp; coffee</p></body></html>") == "Tea & coffee" &&
+            MailForm.SearchExcerpt("A reminder for {name} about @import and <sam@example.org>") == "A reminder for {name} about @import and <sam@example.org>",
+            "Search previews extract visible HTML and preserve ordinary plain text");
+        Check(MailForm.SearchExcerpt(prefix + " another-long-word") == prefix + "…" &&
+            MailForm.SearchExcerpt(new string('x', 499) + "📧") == new string('x', 499) + "…",
+            "Long search previews end at a nearby word boundary and never split a surrogate pair");
         Check(store.UnpackedFiles(account, "Sent", "search").SequenceEqual([exact.Id]) &&
             !store.UnpackedFiles(account, "Sent", "other").Any() && !store.UnpackedFiles(other.Id, "Sent", "search").Any(),
             "Resolved paperclips persist for the matching account, folder and connection");
@@ -1082,6 +1111,15 @@ internal static partial class Program
             Check(FirstResult() == custom, "New results respect the selected folder sort");
             ClickHeader(3);
             Check(FirstResult() == later, "Returning to Date restores newest first");
+            var retained = results.Items[0];
+            retained.Selected = true;
+            var refreshed = later with { Subject = "Updated", CorrespondentName = "New sender", Date = earlier.Date.AddDays(-1) };
+            Check(MailForm.RefreshSearchRow(retained, refreshed, "Renamed"), "Search All detects refreshed metadata");
+            results.Sort();
+            Check(retained.Selected && retained.Index == 2 && ReferenceEquals(retained.Tag, refreshed) &&
+                retained.Text == "Updated" && retained.SubItems[1].Text == "New sender" &&
+                retained.SubItems[2].Text == "Renamed" && retained.SubItems[3].Text == refreshed.Date.ToString("g"),
+                "Confirmed search rows update labels, sort order and preview data without losing selection");
             foreach (int width in new[] { 900, 550, 1150 })
             {
                 dialog.ClientSize = new Size(width, 520);
@@ -1149,8 +1187,15 @@ internal static partial class Program
             store.SaveFolderCache(accountId, "Inbox", connectionKey,
                 [exact with { Folder = "Inbox", Subject = "Annual leave" }]);
             var requests = new List<(string Query, CancellationToken Token)>();
+            var hoverRequests = new List<CancellationToken>();
             var slowMailbox = new SlowCountsMailbox
             {
+                ContentHandler = async token =>
+                {
+                    hoverRequests.Add(token);
+                    await Task.Delay(Timeout.Infinite, token);
+                    return new MailContent("");
+                },
                 ListHandler = async (query, token) =>
                 {
                     requests.Add((query, token));
@@ -1176,7 +1221,42 @@ internal static partial class Program
             Check(requests.Count == 1 && requests[0].Query == "annual leave" && !input.ReadOnly &&
                 accountStop.Visible && list.Items.Count == 1 && list.Items[0].Text == "Annual leave",
                 "Typing searches only the latest query and shows cached results while the server is pending");
+            void HoverResult()
+            {
+                int count = hoverRequests.Count;
+                var row = list.Items[0].Bounds;
+                typeof(ListView).GetMethod("OnMouseMove", Instance)!.Invoke(list,
+                    [new MouseEventArgs(MouseButtons.None, 0, row.Left + 5, row.Top + 5, 0)]);
+                var watch = Stopwatch.StartNew();
+                while (hoverRequests.Count == count && watch.ElapsedMilliseconds < SystemInformation.MouseHoverTime + 3000)
+                {
+                    Application.DoEvents();
+                    Thread.Sleep(5);
+                }
+                Check(hoverRequests.Count == count + 1, "Hovering a result requests its uncached body");
+            }
+            var originalTheme = ThemedPopup.UseDarkTheme;
+            try
+            {
+                ThemedPopup.UseDarkTheme = false;
+                ThemedPopup.RefreshColors(searchWindow);
+                HoverResult();
+                typeof(ListView).GetMethod("OnMouseLeave", Instance)!.Invoke(list, [EventArgs.Empty]);
+                Check(hoverRequests[0].IsCancellationRequested, "Leaving the list cancels a pending preview");
+                ThemedPopup.UseDarkTheme = true;
+                ThemedPopup.RefreshColors(searchWindow);
+                Check(!SystemInformation.HighContrast ||
+                    (list.BackColor == SystemColors.Window && list.ForeColor == SystemColors.WindowText),
+                    "Search results respect system colours in high contrast");
+                HoverResult();
+            }
+            finally
+            {
+                ThemedPopup.UseDarkTheme = originalTheme;
+                ThemedPopup.RefreshColors(searchWindow);
+            }
             input.Text = "changed";
+            Check(hoverRequests[1].IsCancellationRequested, "Changing the query cancels the old row preview");
             Check(requests[0].Token.IsCancellationRequested && list.Items.Count == 0 && !accountStop.Visible,
                 "Editing Search All cancels the preceding server request and clears stale results");
             WaitForRequest(2);
@@ -1281,6 +1361,18 @@ internal static partial class Program
         using var html = new StringReader("<b>Project</b> Alpha 42");
         Check(ServerMailbox.SearchLargeBody(html, true, missing, CancellationToken.None),
             "Streaming search matches visible text across HTML tags");
+        using var metadata = new StringReader("<html><head><title>Hidden title</title></head><body>Visible</body></html>");
+        Check(!ServerMailbox.SearchLargeBody(metadata, true, ["Hidden title"], CancellationToken.None),
+            "Search ignores HTML metadata outside the message body");
+        using var entities = new StringReader("<head><title>Title</title><body>Tea &amp; biscuits</body>");
+        Check(ServerMailbox.SearchLargeBody(entities, true, ["Tea & biscuits"], CancellationToken.None),
+            "Search finds decoded body text after an implicitly closed HTML head");
+        var mixed = MailSearch.Parse("alpha beta SUBJECT:Project https://example.test");
+        Check(mixed.Terms.Count == 4 && mixed.Terms[2].Field == "subject" && mixed.Terms[3].Field == "",
+            "Words before a field and a URL retain their original search scopes");
+        Check(MailSearch.MissingHeaderTerms(mail with { FromAddress = "a@one.test", ToAddresses = "b@two.test" },
+            ["alpha", "a@one.test; b@two.test", "only in body"]).SequenceEqual(["only in body"]),
+            "Multi-term searches still match phrases spanning the combined address list");
         Check(MailSearch.Parse("date:2026-12-03").ServerCriteria() == MailKit.Search.SearchQuery.All,
             "Imported messages are not excluded by a different IMAP delivery date");
     }
@@ -1365,6 +1457,14 @@ internal static partial class Program
         var accounts = (System.Collections.IList)typeof(MailForm).GetField("accounts", Instance)!.GetValue(form)!;
         accounts.Clear();
         accounts.Add(account);
+        // Hold every account slot so the inbox stage has to yield before it can finish.
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (startup)
+        {
+            var limiter = (AccountCheckLimiter)typeof(MailForm).GetField("accountChecks", Instance)!.GetValue(form)!;
+            for (int i = 0; i < 3; i++)
+                _ = limiter.RunAsync(() => release.Task, CancellationToken.None);
+        }
         object? earlierActivity = startup ? null : typeof(MailForm).GetMethod("BeginBatchActivity", Instance)!
             .Invoke(form, ["Background check already running...", false]);
         var refresh = startup
@@ -1376,6 +1476,16 @@ internal static partial class Program
         Check(refresh.IsCompletedSuccessfully && !mailbox.Completion.Task.IsCompleted,
             $"{(startup ? "Startup" : "Manual")} mail checks finish without waiting for slow full-folder sidebar counts");
         var status = (Label)typeof(MailForm).GetField("batchStatus", Instance)!.GetValue(form)!;
+        if (startup)
+        {
+            Check(status.Text == "Checking inboxes..." &&
+                typeof(MailForm).GetField("batchActivity", Instance)!.GetValue(form) is not null,
+                "A pending inbox check retains the startup activity until the remaining folders take over");
+            release.SetResult();
+            watch.Restart();
+            while (status.Text == "Checking inboxes..." && watch.Elapsed < TimeSpan.FromSeconds(2))
+                Application.DoEvents();
+        }
         Check(status.Text == "Inboxes refreshed. Checking remaining folders..." &&
             typeof(MailForm).GetField("batchActivity", Instance)!.GetValue(form) is not null,
             $"{(startup ? "Startup" : "Manual")} refresh keeps the remaining-folders stage visible while sidebar counts are pending");
@@ -1450,7 +1560,9 @@ internal static partial class Program
         public Func<string, CancellationToken, Task<IReadOnlyList<MailSummary>>>? ListHandler { get; init; }
         public Task<IReadOnlyList<MailSummary>> ListAsync(string folder, string query, CancellationToken token) =>
             ListHandler?.Invoke(query, token) ?? Task.FromResult<IReadOnlyList<MailSummary>>([]);
-        public Task<MailContent> LoadContentAsync(Guid id, CancellationToken token) => throw new NotSupportedException();
+        public Func<CancellationToken, Task<MailContent>>? ContentHandler { get; init; }
+        public Task<MailContent> LoadContentAsync(Guid id, CancellationToken token) =>
+            ContentHandler?.Invoke(token) ?? throw new NotSupportedException();
         public Task<IReadOnlyList<MailAttachmentInfo>> GetAttachmentsAsync(Guid id, CancellationToken token) => throw new NotSupportedException();
         public TaskCompletionSource<byte[]>? AttachmentData;
         public async Task DownloadAttachmentAsync(Guid id, string partId, Stream output, CancellationToken token)
@@ -1820,6 +1932,40 @@ internal static partial class Program
         return Convert.ToInt64(command.ExecuteScalar());
     }
 
+    private static void CheckArrivalTiming(string folder)
+    {
+        Directory.CreateDirectory(folder);
+        using var store = new LocalDatabase(Path.Combine(folder, "mail.db"));
+        using var form = new MailForm(store);
+        var endpoint = new MailEndpoint("localhost", 993, "test", "test", false);
+        var mailbox = new ServerMailbox(endpoint, endpoint);
+        var accountType = typeof(MailForm).GetNestedType("MailAccount", BindingFlags.NonPublic)!;
+        var account = Activator.CreateInstance(accountType, Instance, null, ["Test", "test@example.test", mailbox], null)!;
+        var counts = accountType.GetProperty("Counts")!;
+        var initial = new FolderCount(0, 0);
+        counts.SetValue(account, new Dictionary<string, FolderCount> { ["Inbox"] = initial });
+        var stage = typeof(MailForm).GetMethod("StageFolderCount", Instance)!;
+        var publish = typeof(MailForm).GetMethod("PublishReadyCount", Instance)!;
+        var workType = typeof(MailForm).GetNestedType("CacheWork", BindingFlags.NonPublic)!;
+        var work = Activator.CreateInstance(workType, Instance, null, [account, mailbox, "Inbox", "key", null, true, null], null)!;
+        var one = new FolderCount(1, 1);
+        var two = new FolderCount(2, 2);
+        Check(Equals(stage.Invoke(form, [account, "Inbox", one]), initial) &&
+            Equals(stage.Invoke(form, [account, "Inbox", two]), initial), "STATUS changes wait for downloaded mail");
+        var mail = new MailSummary(Guid.NewGuid(), "Inbox", false, false, false, "Hello", "", DateTime.Now, "", "", "", "");
+        FolderCount Published() => ((IReadOnlyDictionary<string, FolderCount>)counts.GetValue(account)!)["Inbox"];
+        publish.Invoke(form, [work, new[] { mail }, one]);
+        Check(Published() == initial, "An older download cannot publish the count for a later arrival");
+        publish.Invoke(form, [work, new[] { mail, mail with { Id = Guid.NewGuid() } }, two]);
+        Check(Published() == two, "Ready folder snapshot publishes the matching count");
+        var ids = Enumerable.Range(0, 12).Select(_ => Guid.NewGuid()).ToArray();
+        Check(ArrivalDownloads.SelectArrivals(ids, ids[8..].ToHashSet(), null).SetEquals(ids[..8]) &&
+            ArrivalDownloads.SelectArrivals(ids, new HashSet<Guid>(), null).Count == ids.Length,
+            "All new UIDs are downloaded, including arrivals into a previously empty folder");
+        Check(ArrivalDownloads.SelectArrivals(ids, ids.ToHashSet(), ids[9..].ToHashSet()).SetEquals(ids[9..]),
+            "All grouped reminder targets require previews even if their headers were already cached");
+    }
+
     private static void CheckCache()
     {
         var cache = new BoundedCache<int, string>(3);
@@ -1907,12 +2053,18 @@ internal static partial class Program
                     <a href="https://example.test/" style="cursor:default" id="link">
                     <span style="cursor:text!important">Text</span><span style="cursor:help">Help</span>
                     <span style="cursor:not-allowed">Disabled</span><span style="cursor:crosshair">Target</span></a>
-                    <a id="placeholder" style="cursor:auto">No destination</a></body>
+                    <a id="placeholder" style="cursor:auto">No destination</a>
+                    <p id="urls">(https://example.test/a(b)). www.example.org, <a href="https://example.test/">www.keep.test</a></p></body>
                     """);
                 Task<bool> loading = preview.DisplayAsync(first, showRemoteImages: false);
                 Check(preview.Visible && !preview.IsShowingDocument, "initial browser render stays visible behind its loading cover");
                 Check(await loading, "blocked-content preview reaches a painted frame");
                 Check(preview.IsShowingDocument, "loading cover is removed only after the preview is painted");
+                Check(await preview.CoreWebView2.ExecuteScriptAsync("""
+                    [...document.querySelectorAll('#urls a')].map(a => a.href).join(' ') ===
+                        'https://example.test/a(b) https://www.example.org/ https://example.test/' &&
+                        document.querySelector('#urls').textContent === '(https://example.test/a(b)). www.example.org, www.keep.test'
+                    """) == "true", "HTML preview links bare URLs and preserves punctuation and existing anchors");
                 var hoverResult = await preview.CoreWebView2.ExecuteScriptAsync("""
                     (() => {
                         const check = (selector, expected) => {
@@ -2159,6 +2311,11 @@ internal static partial class Program
             Check(Enumerable.Range(edge, 2).Any(x => Enumerable.Range(top, link.Height).Any(y =>
                 Math.Abs(image.GetPixel(x, y).GetBrightness() - link.BackColor.GetBrightness()) > 0.35f)),
                 "Repository link begins at the update button's left edge");
+            var fields = (TableLayoutPanel)link.Parent!.Parent!;
+            int authorRow = fields.GetRow(link.Parent) + 1;
+            Check(fields.GetControlFromPosition(0, authorRow)?.Text == "Author:" &&
+                fields.GetControlFromPosition(1, authorRow) is SettingsTextLabel { Text: "Maddie Larsen, 2026+" },
+                "The author credit appears directly below the repository link");
             accountPages.Controls.Add(general);
             accountPages.Controls.SetChildIndex(general, 0);
         }

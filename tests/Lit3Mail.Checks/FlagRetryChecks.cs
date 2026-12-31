@@ -1,5 +1,6 @@
 using System.Reflection;
 using Lit3Mail;
+using MailKit.Net.Imap;
 
 internal static partial class Program
 {
@@ -9,6 +10,12 @@ internal static partial class Program
         await ServerMailbox.RetryFlagUpdateAsync(() => ++attempts < 3
             ? Task.FromException(new IOException("Disconnected")) : Task.CompletedTask, CancellationToken.None);
         Check(attempts == 3, "Flag updates recover after two temporary connection failures");
+        const string systemError = "System Error (Failure)";
+        attempts = 0;
+        await ServerMailbox.RetryFlagUpdateAsync(() => ++attempts == 1
+            ? Task.FromException(new ImapCommandException(ImapCommandResponse.No, systemError, "STORE failed"))
+            : Task.CompletedTask, CancellationToken.None);
+        Check(attempts == 2, "Flag updates recover from Gmail's intermittent STORE system error");
         attempts = 0;
         try
         {
@@ -17,6 +24,8 @@ internal static partial class Program
         }
         catch (TimeoutException) { Check(attempts == 3, "Persistent connection failure stops after three attempts"); }
         foreach (Exception error in new Exception[] { new InvalidOperationException("Permission denied"),
+            new ImapCommandException(ImapCommandResponse.No, "Permission denied", "STORE failed"),
+            new ImapCommandException(ImapCommandResponse.Bad, systemError, "STORE failed"),
             new MailKit.Security.AuthenticationException("Sign-in rejected") })
         {
             attempts = 0;

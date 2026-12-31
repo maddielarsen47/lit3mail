@@ -510,6 +510,37 @@ internal sealed class HtmlMailPreview : WebView2
             {
                 await RefreshScrollbarThemeAsync();
                 await core.ExecuteScriptAsync("""
+                    // Only replace text nodes. Keep sender links and attributes intact.
+                    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+                    const candidates = [];
+                    while (walker.nextNode()) {
+                        const node = walker.currentNode;
+                        if (/\b(?:https?:\/\/|www\.)/i.test(node.data) &&
+                            !node.parentElement.closest('a,script,style,textarea,select,button,svg,code'))
+                            candidates.push(node);
+                    }
+                    for (const node of candidates) {
+                        const fragment = document.createDocumentFragment();
+                        let start = 0;
+                        for (const match of node.data.matchAll(/(?<![\w@./])(?:https?:\/\/|www\.)[^\s<>"']+/gi)) {
+                            let label = match[0].replace(/[.,;:!?\]}]+$/, '');
+                            let extra = label.split(')').length - label.split('(').length;
+                            while (extra-- > 0 && label.endsWith(')')) label = label.slice(0, -1);
+                            let url;
+                            try { url = new URL(/^www\./i.test(label) ? 'https://' + label : label); }
+                            catch { continue; }
+                            if (!url.hostname || url.username || url.password) continue;
+                            const anchor = document.createElement('a');
+                            anchor.href = url.href;
+                            anchor.textContent = label;
+                            fragment.append(node.data.slice(start, match.index), anchor);
+                            start = match.index + label.length;
+                        }
+                        if (start) {
+                            fragment.append(node.data.slice(start));
+                            node.replaceWith(fragment);
+                        }
+                    }
                     // Some email templates explicitly reset all body spacing.
                     // Restore a small reading inset only when none remains.
                     const bodyStyle = getComputedStyle(document.body);
@@ -726,16 +757,21 @@ internal sealed class HtmlMailPreview : WebView2
         uri.Scheme is "https" or "http" && uri.Host.Length > 0 &&
         !string.Equals(uri.Host, PreviewHost, StringComparison.OrdinalIgnoreCase) ? uri : null;
 
-    private void OpenClickedLink(string address, bool userInitiated)
+    private void OpenClickedLink(string address, bool userInitiated) =>
+        OpenClickedLink(this, address, userInitiated, OpenMailtoRequested);
+
+    internal static void OpenClickedLink(Control owner, string address, bool userInitiated, Action<string>? openMailto)
     {
+        if (address.StartsWith("www.", StringComparison.OrdinalIgnoreCase))
+            address = "https://" + address;
         if (userInitiated && address.StartsWith("mailto:", StringComparison.OrdinalIgnoreCase))
         {
-            this.PostIfHandleAvailable(() => OpenMailtoRequested?.Invoke(address));
+            owner.PostIfHandleAvailable(() => openMailto?.Invoke(address));
             return;
         }
         if (GetClickedWebLink(address, userInitiated) is not { } link)
             return;
-        this.PostIfHandleAvailable(() =>
+        owner.PostIfHandleAvailable(() =>
         {
             try
             {
@@ -743,7 +779,7 @@ internal sealed class HtmlMailPreview : WebView2
             }
             catch (Exception error) when (error is System.ComponentModel.Win32Exception or InvalidOperationException)
             {
-                ThemedPopup.Show(FindForm(), "Could not open the link in your default browser.", "Lit3Mail");
+                ThemedPopup.Show(owner.FindForm(), "Could not open the link in your default browser.", "Lit3Mail");
             }
         });
     }

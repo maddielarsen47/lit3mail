@@ -2,7 +2,7 @@
 
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <Version>1.0.27</Version>
+    <Version>1.0.28</Version>
     <TargetFramework>net10.0-windows10.0.19041.0</TargetFramework>
     <WindowsPackageType>None</WindowsPackageType>
     <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
@@ -13,6 +13,24 @@
     <ApplicationIcon>Envelope.ico</ApplicationIcon>
     <WindowsAppSdkVersion>2.6.4</WindowsAppSdkVersion>
   </PropertyGroup>
+
+  <!-- The Windows App SDK loads native components from the extracted bundle. -->
+  <PropertyGroup Condition="'$(Configuration)' == 'Release' or '$(Configuration)' == 'Portable'">
+    <Optimize>true</Optimize>
+    <SelfContained>false</SelfContained>
+    <PublishSingleFile>true</PublishSingleFile>
+    <EnableMsixTooling>true</EnableMsixTooling>
+    <IncludeAllContentForSelfExtract>true</IncludeAllContentForSelfExtract>
+    <CopyOutputSymbolsToPublishDirectory>false</CopyOutputSymbolsToPublishDirectory>
+  </PropertyGroup>
+
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <PublishDir Condition="'$(PublishDir)' == ''">$(MSBuildProjectDirectory)\bin\Release\$(RuntimeIdentifier)\Package\</PublishDir>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(Configuration)' == 'Release'">
+    <UpToDateCheckBuilt Include="$(PublishDir)Lit3Mail.exe" />
+  </ItemGroup>
 
   <ItemGroup>
     <EmbeddedResource Include="Envelope.ico" />
@@ -28,11 +46,34 @@
   </ItemGroup>
 
   <ItemGroup>
-    <None Include="../README.md" Link="README.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <None Include="../LICENCE.md" Link="LICENCE.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <None Include="$(PkgMicrosoft_WindowsAppSDK_Base)/license.txt" Link="ThirdParty/WindowsAppSDK/LICENSE.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <None Include="$(PkgMicrosoft_WindowsAppSDK_Base)/NOTICE.txt" Link="ThirdParty/WindowsAppSDK/NOTICE.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <None Include="../README.md;../LICENCE.md" Link="Docs/%(Filename)%(Extension)"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
+    <None Include="$(PkgMicrosoft_WindowsAppSDK_Base)/license.txt;$(PkgMicrosoft_WindowsAppSDK_Base)/NOTICE.txt"
+          Link="Docs/ThirdParty/WindowsAppSDK/%(Filename)%(Extension)"
+          CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" ExcludeFromSingleFile="true" />
   </ItemGroup>
+
+  <!-- Existing installations validate the app assembly and both manifests before updating. -->
+  <Target Name="PublishUpdateMetadata" AfterTargets="Publish" Condition="'$(PublishSingleFile)' == 'true'">
+    <Copy SourceFiles="$(TargetPath);$(ProjectDepsFilePath);$(ProjectRuntimeConfigFilePath)"
+          DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
+  </Target>
+
+  <!-- Reuse the SDK's publish steps without starting a nested build. -->
+  <Target Name="BuildCompactRelease" AfterTargets="Build"
+          Condition="'$(Configuration)' == 'Release' and '$(DesignTimeBuild)' != 'true' and '$(PublishSingleFile)' == 'true' and '$(_IsPublishing)' != 'true'"
+          DependsOnTargets="PrepareForPublish;ComputeAndCopyFilesToPublishDirectory;PublishUpdateMetadata">
+    <Message Importance="high" Text="Compact Lit3Mail package: $(PublishDir)" />
+    <ItemGroup Condition="'$(Lit3MailDeployDir)' != ''">
+      <_CompactFile Include="$(PublishDir)Lit3Mail.exe;$(PublishDir)Lit3Mail.dll;$(PublishDir)Lit3Mail.deps.json;$(PublishDir)Lit3Mail.runtimeconfig.json" />
+      <_CompactDocs Include="$(PublishDir)Docs\**\*" />
+    </ItemGroup>
+    <Copy Condition="'$(Lit3MailDeployDir)' != ''" SourceFiles="@(_CompactFile)"
+          DestinationFolder="$(Lit3MailDeployDir)" SkipUnchangedFiles="true" />
+    <Copy Condition="'$(Lit3MailDeployDir)' != ''" SourceFiles="@(_CompactDocs)"
+          DestinationFiles="@(_CompactDocs->'$(Lit3MailDeployDir)\Docs\%(RecursiveDir)%(Filename)%(Extension)')"
+          SkipUnchangedFiles="true" />
+  </Target>
 
   <!-- The WebView2 package adds WPF references even in a WinForms project. -->
   <Target Name="RemoveUnusedWebView2WpfReference" BeforeTargets="ResolveAssemblyReferences">

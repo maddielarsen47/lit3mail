@@ -21,6 +21,7 @@ internal static class ReleaseUpdate
     internal static bool IsAdministratorUpdate =>
         Environment.GetCommandLineArgs().Any(IsAdministratorUpdateArgument);
     private const string Repository = "maddielarsen47/lit3mail";
+    internal const string RepositoryUrl = "https://github.com/" + Repository + "/";
     private static readonly HttpClient Client = new() { Timeout = TimeSpan.FromMinutes(3) };
 
     static ReleaseUpdate() => Client.DefaultRequestHeaders.UserAgent.ParseAdd("Lit3Mail-Updater");
@@ -28,6 +29,12 @@ internal static class ReleaseUpdate
     internal sealed record Release(Version Version, Uri Download, string? Digest);
 
     public static Version InstalledVersion => Version.Parse(typeof(ReleaseUpdate).Assembly.GetName().Version!.ToString(3));
+
+    // A bundled app's BaseDirectory can point to its temporary extraction folder.
+    internal static string InstallDirectory =>
+        string.Equals(Path.GetFileName(Environment.ProcessPath), "Lit3Mail.exe", StringComparison.OrdinalIgnoreCase)
+            ? Path.GetDirectoryName(Environment.ProcessPath!)!
+            : Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory);
 
     public static async Task<Release?> CheckAsync(CancellationToken token)
     {
@@ -84,7 +91,7 @@ internal static class ReleaseUpdate
     {
         try
         {
-            CheckInstallWriteAccess(AppContext.BaseDirectory);
+            CheckInstallWriteAccess(InstallDirectory);
             return false;
         }
         catch (UnauthorizedAccessException)
@@ -104,7 +111,7 @@ internal static class ReleaseUpdate
     public static async Task<StagedRelease> StageAsync(Release release, CancellationToken token)
     {
         string executable = Environment.ProcessPath ?? "";
-        string install = AppContext.BaseDirectory;
+        string install = InstallDirectory;
         if (!Path.GetFileName(executable).Equals("Lit3Mail.exe", StringComparison.OrdinalIgnoreCase) ||
             !File.Exists(Path.Combine(install, "Lit3Mail.dll")))
             throw new InvalidOperationException("Start Lit3Mail.exe from its portable installation folder to update.");

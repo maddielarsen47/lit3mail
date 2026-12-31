@@ -21,7 +21,7 @@ namespace Lit3Mail
                     if (args.Contains(desktopRestartArgument))
                         throw new InvalidOperationException("Windows is configured to run this installation as administrator. Turn off 'Run this program as an administrator' in its compatibility settings.");
                     DesktopShell.Start(Environment.ProcessPath ?? throw new InvalidOperationException("Could not locate Lit3Mail.exe."),
-                        args.Append(desktopRestartArgument), AppContext.BaseDirectory);
+                        args.Append(desktopRestartArgument), ReleaseUpdate.InstallDirectory);
                     return;
                 }
             }

@@ -10,7 +10,8 @@ internal static partial class Program
         using var form = new MailForm(store);
         _ = form.Handle;
         var requests = new List<TaskCompletionSource<IReadOnlyDictionary<string, FolderCount>>>();
-        var mailbox = new SlowCountsMailbox { CountsHandler = token =>
+        var summaries = new TaskCompletionSource<IReadOnlyList<MailSummary>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var mailbox = new SlowCountsMailbox { ListHandler = (_, token) => summaries.Task.WaitAsync(token), CountsHandler = token =>
         {
             var pending = new TaskCompletionSource<IReadOnlyDictionary<string, FolderCount>>(TaskCreationOptions.RunContinuationsAsynchronously);
             requests.Add(pending);
@@ -29,14 +30,22 @@ internal static partial class Program
             while (!condition() && watch.Elapsed < TimeSpan.FromSeconds(5)) Application.DoEvents();
             Check(condition(), "Queued mail check advances without being dropped");
         }
-        using var olderSummaryLoad = new CancellationTokenSource();
+        var selected = typeof(MailForm).GetField("selectedFolder", Instance)!;
+        selected.SetValue(form, Activator.CreateInstance(selected.FieldType, Instance, null, [account, "Inbox"], null));
+        Task Load(TimeSpan timeout) => (Task)typeof(MailForm).GetMethod("ShowFolder", Instance)!.Invoke(form,
+            [null, false, false, false, false, false, true, true, timeout, null, null])!;
+        var stalled = Load(TimeSpan.FromMilliseconds(100));
+        WaitUntil(() => stalled.IsCompleted);
+        Check(stalled.IsCompletedSuccessfully && status.Text.Contains("server stopped responding"),
+            "A stalled folder load reports a server timeout");
         typeof(MailForm).GetField("refreshingManually", Instance)!.SetValue(form, true);
-        typeof(MailForm).GetField("folderLoad", Instance)!.SetValue(form, olderSummaryLoad);
+        var olderSummaryLoad = Load(TimeSpan.FromSeconds(30));
         Click();
-        Check(olderSummaryLoad.IsCancellationRequested && requests.Count == 0 && status.Text == "Mail check queued...",
-            "A click during an existing manual refresh is queued and cancels the older summary download");
+        WaitUntil(() => olderSummaryLoad.IsCompleted);
+        Check(olderSummaryLoad.IsCompletedSuccessfully && requests.Count == 0 && status.Text == "Mail check queued...",
+            "Clicking Check again cancels the older download without replacing the queued status with a timeout");
         typeof(MailForm).GetField("refreshingManually", Instance)!.SetValue(form, false);
-        typeof(MailForm).GetField("folderLoad", Instance)!.SetValue(form, null);
+        summaries.SetResult([]);
         WaitUntil(() => requests.Count == 1);
         Click(); Click();
         Check(status.Text == "Mail check queued..." && requests.Count == 1,

@@ -24,7 +24,7 @@ public partial class MailForm
             searching($"Searching cached mail in {title}", false);
             try
             {
-                var matches = await Task.Run(() => database!.SearchFolderCache(accountId, folder, key, query, token), token);
+                var matches = await Task.Run(() => database!.SearchFolderCache(accountId, folder, key, parsed, token), token);
                 return new(folder, title, matches, false);
             }
             catch (Exception error) when (error is Microsoft.Data.Sqlite.SqliteException or System.Text.Json.JsonException)
@@ -176,6 +176,55 @@ public partial class MailForm
         return (input, stop, results, status, exact, clear);
     }
 
+    internal static bool RefreshSearchRow(ListViewItem item, MailSummary mail, string title)
+    {
+        if (ReferenceEquals(item.Tag, mail) && item.SubItems[2].Text == title)
+            return false;
+
+        string name = string.IsNullOrWhiteSpace(mail.CorrespondentName)
+            ? (mail.Folder is "Sent" or "Drafts" ? mail.ToAddresses : mail.FromAddress)
+            : mail.CorrespondentName;
+        item.Tag = mail;
+        item.Text = mail.Subject;
+        item.SubItems[1].Text = name;
+        item.SubItems[2].Text = title;
+        item.SubItems[3].Text = mail.Date.ToString("g");
+        return true;
+    }
+
+    internal static string SearchExcerpt(string body)
+    {
+        const int limit = 500;
+        string text = System.Text.RegularExpressions.Regex.Replace(
+            MailPreviewText.ExcerptContent(body), @"[\s\p{Cc}]+", " ").Trim();
+        if (text.Length <= limit)
+            return text;
+
+        int end = text.LastIndexOf(' ', limit);
+        if (end < limit - 60)
+            end = char.IsHighSurrogate(text[limit - 1]) ? limit - 1 : limit;
+        return text[..end] + "…";
+    }
+
+    private async Task<string?> LoadSearchExcerptAsync(MailAccount account, string key, MailSummary mail,
+        CancellationToken token)
+    {
+        try
+        {
+            string? cached = await Task.Run(() => database?.LoadBodyExcerpt(account.Id, mail.Folder, key, mail.Id), token);
+            if (cached is not null)
+                return cached;
+        }
+        catch (Microsoft.Data.Sqlite.SqliteException) { }
+
+        token.ThrowIfCancellationRequested();
+        if (account.ConnectionKey() != key || account.Mailbox is not { } mailbox)
+            return null;
+        if (mailbox is ServerMailbox server)
+            return NetworkUnavailable() ? null : await server.LoadBodyExcerptAsync(mail.Id, token);
+        return (await mailbox.LoadContentAsync(mail.Id, token)).Body;
+    }
+
     private void ShowAccountSearch()
     {
         if (SelectedFolder is not { } entry)
@@ -189,6 +238,62 @@ public partial class MailForm
             ClientSize = new Size(900, 520), MinimumSize = new Size(550, 320), Padding = new Padding(12)
         };
         var (input, stop, results, status, toggle, clear) = BuildSearchAllControls(dialog);
+        var hint = new ToolTip { StripAmpersands = false };
+        ListViewItem? hovered = null;
+        CancellationTokenSource? pendingHint = null;
+        void HideHint()
+        {
+            hovered = null;
+            pendingHint?.Cancel();
+            pendingHint = null;
+            if (results.IsHandleCreated)
+                hint.Hide(results);
+        }
+        results.MouseLeave += (_, _) => HideHint();
+        results.MouseWheel += (_, _) => HideHint();
+        results.MouseDown += (_, _) => HideHint();
+        dialog.Deactivate += (_, _) => HideHint();
+        dialog.Disposed += (_, _) =>
+        {
+            pendingHint?.Cancel();
+            hint.Dispose();
+        };
+        results.MouseMove += async (_, e) =>
+        {
+            var item = results.GetItemAt(e.X, e.Y);
+            if (item == hovered)
+                return;
+            HideHint();
+            if (item?.Tag is not MailSummary mail || e.Button != MouseButtons.None)
+                return;
+
+            hovered = item;
+            using var load = CancellationTokenSource.CreateLinkedTokenSource(mailboxLifetime.Token);
+            pendingHint = load;
+            var token = load.Token;
+            try
+            {
+                await Task.Delay(SystemInformation.MouseHoverTime, token);
+                if (!AccountAvailable())
+                    return;
+                string? body = await LoadSearchExcerptAsync(account, key, mail, token);
+                if (token.IsCancellationRequested || !AccountAvailable() || body is null)
+                    return;
+                var point = results.PointToClient(Cursor.Position);
+                string text = SearchExcerpt(body);
+                if (text.Length > 0 && results.GetItemAt(point.X, point.Y) == item)
+                {
+                    text = System.Text.RegularExpressions.Regex.Replace(text, @"(.{1,75})(?: |$)", "$1\r\n").TrimEnd();
+                    hint.Show(text, results, point.X, point.Y + results.LogicalToDeviceUnits(20), 15000);
+                }
+            }
+            catch (Exception) { /* A cancelled or unavailable preview should leave search undisturbed. */ }
+            finally
+            {
+                if (pendingHint == load)
+                    pendingHint = null;
+            }
+        };
         StyleButton(stop, stopSearch.BackColor, stopSearch.ForeColor, stopSearch.FlatAppearance.BorderColor,
             stopSearch.FlatAppearance.MouseOverBackColor);
         stop.TextAlign = stopSearch.TextAlign;
@@ -204,6 +309,7 @@ public partial class MailForm
         CancellationTokenSource? running = null;
         void ResetSearch()
         {
+            HideHint();
             var previous = running;
             running = null;
             previous?.Cancel();
@@ -303,6 +409,7 @@ public partial class MailForm
                     var previous = rows.GetValueOrDefault(batch.Folder) ?? [];
                     var current = new Dictionary<Guid, ListViewItem>();
                     var added = new List<ListViewItem>();
+                    bool updated = false;
                     results.BeginUpdate();
                     try
                     {
@@ -310,22 +417,26 @@ public partial class MailForm
                         {
                             if (!previous.Remove(mail.Id, out var item))
                             {
-                                string name = string.IsNullOrWhiteSpace(mail.CorrespondentName)
-                                    ? (mail.Folder is "Sent" or "Drafts" ? mail.ToAddresses : mail.FromAddress)
-                                    : mail.CorrespondentName;
-                                item = new ListViewItem(new[] { mail.Subject, name, batch.Title, mail.Date.ToString("g") })
-                                    { Tag = mail };
+                                item = new ListViewItem(new[] { "", "", "", "" });
+                                RefreshSearchRow(item, mail, batch.Title);
                                 added.Add(item);
                             }
+                            else
+                                updated |= RefreshSearchRow(item, mail, batch.Title);
                             current.Add(mail.Id, item);
                         }
                         foreach (var stale in previous.Values)
                             stale.Remove();
                         if (added.Count > 0)
                             results.Items.AddRange(added.ToArray());
+                        else if (updated)
+                            results.Sort();
                         rows[batch.Folder] = current;
                     }
                     finally { results.EndUpdate(); }
+                    var pointer = results.PointToClient(Cursor.Position);
+                    if (hovered is not null && results.GetItemAt(pointer.X, pointer.Y) != hovered)
+                        HideHint();
                 }
                 token.ThrowIfCancellationRequested();
                 status.Text = $"{results.Items.Count:N0} matches. Double-click to open." +

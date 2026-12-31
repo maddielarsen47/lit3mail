@@ -284,7 +284,7 @@ public partial class MailForm : Form, IMessageFilter
     private readonly PaddedMailBody previewBody = new()
     {
         Dock = DockStyle.Fill, ReadOnly = true, BorderStyle = BorderStyle.None,
-        BackColor = SystemColors.Window, DetectUrls = false
+        BackColor = SystemColors.Window, DetectUrls = true
     };
     private int sortColumn = 5;
     private readonly Font unreadFont = new("Segoe UI", 10, FontStyle.Bold);
@@ -394,6 +394,8 @@ public partial class MailForm : Form, IMessageFilter
         messages.AccessibleName = "Email list";
         messages.AccessibleDescription = "Press Control+Shift+S to sort by the current column; press again to reverse the order.";
         previewBody.AccessibleName = "Email body";
+        previewBody.OpenMailtoRequested += OpenMailto;
+        composeQuoteFallback.OpenMailtoRequested += OpenMailto;
         var mailActions = new Panel { Dock = DockStyle.Top, Height = 52, Padding = new Padding(0, 0, 0, 14) };
         mailActions.Controls.Add(newEmail);
         mailActions.Controls.Add(checkMail);
@@ -1474,11 +1476,12 @@ public partial class MailForm : Form, IMessageFilter
             ? reminder.MessageId : (Guid?)null;
         pendingReminderMessage = null;
         folderLoad?.Cancel();
-        using var progressDeadline = new ProgressDeadline(mailboxLifetime.Token, refreshTimeout);
-        var load = progressDeadline.Cancellation;
+        // Keep explicit cancellation (including another Check click) separate from inactivity.
+        using var load = CancellationTokenSource.CreateLinkedTokenSource(mailboxLifetime.Token);
+        using var progressDeadline = new ProgressDeadline(load.Token, refreshTimeout);
         folderLoad = load;
         PauseBackgroundCacheForFolderLoad();
-        var token = load.Token;
+        var token = progressDeadline.Cancellation.Token;
         var mailbox = entry.Account.Mailbox;
         var flagOverrides = flagUpdates.Where(pair => ReferenceEquals(pair.Key.Mailbox, mailbox))
             .ToDictionary(pair => (pair.Key.Id, pair.Key.ReadFlag), pair => pair.Value.Value);
@@ -1573,11 +1576,14 @@ public partial class MailForm : Form, IMessageFilter
                             if (!requestToken.IsCancellationRequested)
                                 PublishBatch(batch);
                         }, prioritizedMessage: reminderMessage,
-                            cachedSearchMatches: cachedSearch, summaryLoadingChanged: loading =>
+                            cachedSearchMatches: cachedSearch, syncProgress: progressDeadline.ReportProgress,
+                            summaryLoadingChanged: loading =>
                             {
                                 progressDeadline.ReportProgress();
                                 summaryLoadingChanged?.Invoke(loading);
-                            }, summaryProgress: summaryProgress),
+                            }, summaryProgress: summaryProgress,
+                            downloads: connectionKey is null ? null : new ArrivalDownloads(database!, entry.Account.Id,
+                                folder, connectionKey, server, requestToken, progress: progressDeadline.ReportProgress)),
                     _ => await mailbox.ListAsync(folder, query, requestToken)
                 };
                 requestToken.ThrowIfCancellationRequested();
@@ -1605,8 +1611,6 @@ public partial class MailForm : Form, IMessageFilter
             var current = SelectedMessage;
             bool wasCached = showingCachedFolder;
             selected = current;
-            if (mailbox is not null && string.IsNullOrWhiteSpace(query) && !IsPendingMoveSource())
-                SetFolderCount(entry.Account, folder, folderMail.Count(mail => !ApplyFlagOverrides(mail).Read), folderMail.Count, listIsCurrent: true);
             SetCachedFolder(false);
             if (receivedBatch && !seededSearch && !mergedFirstBatch)
                 SortPublishedRows();
@@ -1616,6 +1620,14 @@ public partial class MailForm : Form, IMessageFilter
                     preserveScrollAnchor: (!debounce && !clearingSearch) || receivedBatch || seededSearch,
                     preserveSelection: seededSearch);
             loadedUnfilteredFolder = string.IsNullOrWhiteSpace(query) ? entry : null;
+            if (loadedUnfilteredFolder is not null && !IsPendingMoveSource())
+            {
+                if (mailbox is ServerMailbox loaded)
+                    pendingFolderCounts.Remove((loaded, folder));
+                SetFolderCount(entry.Account, folder, folderMail.Count(mail => !ApplyFlagOverrides(mail).Read), folderMail.Count, listIsCurrent: true);
+                if (mailbox is ServerMailbox && skipFolderCounts)
+                    _ = SavePublishedCountsAsync(entry.Account);
+            }
             if (reminderMessage is { } targetId && folderMail.Any(mail => mail.Id == targetId))
             {
                 reminderPreview = SelectReminderMessageAsync(targetId);
@@ -1639,13 +1651,15 @@ public partial class MailForm : Form, IMessageFilter
                 token.ThrowIfCancellationRequested();
                 QueueBackgroundCache(entry, cacheMail);
             }
-            await Task.WhenAll(preview, reminderPreview, skipFolderCounts ? Task.CompletedTask :
-                RefreshFolderCounts(entry.Account, mailbox, refreshCounts, token));
+            // Manual and startup checks can finish while the independent preview request continues.
+            if (!skipFolderCounts || refreshTimeout is null)
+                await Task.WhenAll(preview, reminderPreview, skipFolderCounts ? Task.CompletedTask :
+                    RefreshFolderCounts(entry.Account, mailbox, refreshCounts, token));
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested)
         {
-            if (refreshTimeout is not null && ReferenceEquals(folderLoad, load) &&
-                !mailboxLifetime.IsCancellationRequested && !IsDisposed)
+            if (refreshTimeout is not null && !load.IsCancellationRequested &&
+                ReferenceEquals(folderLoad, load) && !IsDisposed)
                 ShowBatchStatus("The mail server stopped responding. Loaded messages are still available; try again to continue.");
         }
         catch (Exception error)
@@ -2036,11 +2050,8 @@ public partial class MailForm : Form, IMessageFilter
                 UpdateOfflineIndicator();
                 account.CountsUpdatedAt = DateTimeOffset.UtcNow;
                 UpdateSidebarCounts(account, counts);
-                if (database is not null && mailbox is ServerMailbox)
-                {
-                    string key = account.ConnectionKey();
-                    await Task.Run(() => database.SaveCachedFolderCounts(account.Id, key, counts));
-                }
+                if (mailbox is ServerMailbox)
+                    await SavePublishedCountsAsync(account);
             }
         }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -2052,6 +2063,25 @@ public partial class MailForm : Form, IMessageFilter
                 UpdateOfflineIndicator();
             }
             // Keep the last counts if STATUS fails. Folder contents remain usable.
+        }
+    }
+
+    private Task countSave = Task.CompletedTask;
+
+    private Task SavePublishedCountsAsync(MailAccount account)
+    {
+        if (database is null || backgroundShutdown || IsDisposed) return Task.CompletedTask;
+        var snapshot = account.Counts;
+        string key = account.ConnectionKey();
+        return countSave = SaveAsync(countSave);
+
+        async Task SaveAsync(Task previous)
+        {
+            await previous;
+            if (IsDisposed || backgroundShutdown || !accounts.Contains(account) ||
+                !ReferenceEquals(snapshot, account.Counts) || key != account.ConnectionKey()) return;
+            try { await Task.Run(() => database.SaveCachedFolderCounts(account.Id, key, snapshot)); }
+            catch (Microsoft.Data.Sqlite.SqliteException) { } // The next refresh saves a fresh snapshot.
         }
     }
 

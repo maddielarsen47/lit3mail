@@ -64,8 +64,13 @@ and the corresponding port specified by your provider. Both modes require encryp
   and sender address match, but Windows could not confirm trust using local data.
   Checking a server message may require downloading the original email.
 
-- Lit3Mail refreshes inboxes once per minute, and performs full refresh 
-  every 10 minutes, while open.
+- While open, Lit3Mail listens for Inbox changes using IMAP IDLE on one
+  read-only connection per supported account. If IDLE is unavailable or
+  disconnects, Lit3Mail checks the Inbox once per minute. Full refreshes
+  still run every 5 minutes. Other folders use periodic checks.
+  New arrivals are prepared before the list and folder count update. On
+  the first sync, Lit3Mail prepares the newest six previews first and
+  fills the historical cache in the background. Attachments remain on demand.
   During an app session, folder refreshes reuse existing message summaries and
   download full summaries only for missing messages. Flags and deletions are
   reconciled using QRESYNC or CONDSTORE when supported, with a flags-only
@@ -73,6 +78,7 @@ and the corresponding port specified by your provider. Both modes require encryp
 - When Windows allows banners, new mail notifications stay visible until you
   dismiss them or return to Lit3Mail. Turn them off per account under
   **Desktop notifications** in Settings.
+  Reminders only include unread arrivals with locally available previews.
   Notifications also appear while Lit3Mail is focused.
 - **Search** filters the current folder. Choose **Search All** to search every folder
   and label in the current account. Cached matches appear first. The server
@@ -99,6 +105,10 @@ and the corresponding port specified by your provider. Both modes require encryp
   current folder as a ZIP of EML files. Folder export includes every message
   in the folder, even when a search filter is active. You can cancel an
   export while it runs.
+- Web addresses beginning with `https://`, `http://` or `www.` become links when reading and composing.
+  In the composer, select text and press **Ctrl+K** (**Link**) to add a destination, or place
+  the cursor in a link to edit it. **Ctrl+Shift+K** (**Unlink**) keeps the text.
+  Ctrl-click a link in the composer to open it.
 - Drag account tabs in **Settings** to change their order in the mail sidebar.
 - Untick **Images & Remote Content** in the folders panel to hide images by default
   and prevent senders from capturing mail-open data.
@@ -165,6 +175,18 @@ Built in C#, WinForms, for Windows, using the [.NET 10 SDK](https://dotnet.micro
 The [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)
 provides HTML previews. Lit3Mail can display the plain-text version if the
 runtime is unavailable.
+
+Build **Release** in Visual Studio or run `dotnet build Lit3Mail/Lit3Mail.csproj -c Release`
+to produce the compact package in `Lit3Mail/bin/Release/<runtime>/Package/`.
+For a local post-build copy, set `Lit3MailDeployDir` in `Lit3Mail.csproj.user`
+for Visual Studio Release builds. The destination must be writable.
+Debug builds skip packaging and deployment.
+
+Zip the contents of the `Package` folder together. Keep `Lit3Mail.exe`,
+`Lit3Mail.dll`, `Lit3Mail.deps.json` and `Lit3Mail.runtimeconfig.json` together
+for compatibility with the updater. The `Docs` folder contains the README,
+licence and third-party notices. The executable extracts its bundled libraries
+on first launch and requires the same .NET 10 Desktop Runtime as the regular build.
 
 Before publishing a release, restore dependencies, run
 `dotnet list Lit3Mail/Lit3Mail.csproj package --vulnerable --include-transitive`

@@ -20,17 +20,23 @@ public partial class MailForm
     private void InitializeAutoRefresh()
     {
         var timer = new System.Windows.Forms.Timer(components!) { Interval = 60_000 };
-        int minutesUntilFullRefresh = 10;
+        const int FullRefreshMinutes = 5;
+        int minutesUntilFullRefresh = FullRefreshMinutes;
         timer.Tick += async (_, _) =>
         {
+            StartInboxWatches();
             bool fullRefresh = --minutesUntilFullRefresh <= 0;
             if (fullRefresh && refreshingAutomatically)
                 return;
             if (fullRefresh)
-                minutesUntilFullRefresh = 10;
+                minutesUntilFullRefresh = FullRefreshMinutes;
             await RefreshMailAsync(fullRefresh);
         };
-        Shown += (_, _) => timer.Start();
+        Shown += (_, _) =>
+        {
+            timer.Start();
+            StartInboxWatches();
+        };
         PowerModeChangedEventHandler powerChanged = (_, args) => this.PostIfHandleAvailable(async () =>
         {
             if (args.Mode == PowerModes.Suspend)
@@ -38,6 +44,8 @@ public partial class MailForm
                 wakeRefresh?.Cancel();
                 wakeRefresh = null;
                 recoveringFromSleep = true;
+                foreach (var account in inboxWatches.Keys.ToArray())
+                    StopInboxWatch(account);
                 folderLoad?.Cancel();
                 previewLoad?.Cancel();
                 PauseBackgroundCacheForFolderLoad();
@@ -93,6 +101,7 @@ public partial class MailForm
                 if (!IsDisposed && !Disposing)
                 {
                     UpdateOfflineIndicator();
+                    StartInboxWatches();
                     ResumeBackgroundCache();
                     await CheckMailIndicatorsAsync();
                 }
@@ -169,18 +178,19 @@ public partial class MailForm
             var activeInbox = refreshList && current?.Folder == "Inbox" && string.IsNullOrWhiteSpace(search.Text)
                 ? current.Account : null;
             bool reloadCurrent = refreshList && (manual || string.IsNullOrWhiteSpace(search.Text)) &&
-                (fullRefresh || activeInbox is not null);
+                (fullRefresh || activeInbox is not null && inboxWatches.GetValueOrDefault(activeInbox)?.Connected != true);
             var inboxChecks = manual
-                ? Task.WhenAll(accounts.ToArray().Select(account => RefreshInboxCountAsync(account, token)))
+                ? Task.WhenAll(accounts.Where(account => account != activeInbox).ToArray()
+                    .Select(account => RefreshInboxCountAsync(account, token)))
                 : Task.CompletedTask;
             bool loadingOlderSummaries = false;
             Task? remainingStage = null;
-            async Task StartRemainingStageAsync()
+            Task StartRemainingStageAsync()
             {
-                await inboxChecks;
+                // Transfer ownership before yielding so the outer finally cannot hide a pending check.
                 var remainingActivity = activity;
                 activity = null;
-                await RefreshRemainingFoldersAsync(remainingActivity, token);
+                return RefreshRemainingFoldersAsync(remainingActivity, inboxChecks, token);
             }
             if (reloadCurrent)
                 await ShowFolder(SelectedMessage, refreshCounts: fullRefresh && !manual,
@@ -198,9 +208,10 @@ public partial class MailForm
 
             if (token.IsCancellationRequested || IsDisposed)
                 return;
-            if (unfocusedSince is null)
+            if (manual || fullRefresh)
                 _ = CheckMailIndicatorsAsync();
-            QueueInboxRefresh(activeInbox);
+            if (fullRefresh)
+                QueueInboxRefresh(activeInbox);
 
             if (manual)
             {
@@ -211,7 +222,8 @@ public partial class MailForm
 
             if (!fullRefresh)
             {
-                await Task.WhenAll(accounts.Where(account => account != activeInbox)
+                await Task.WhenAll(accounts.Where(account => account != activeInbox &&
+                        inboxWatches.GetValueOrDefault(account)?.Connected != true)
                     .Select(account => RefreshInboxCountAsync(account, token)).ToArray());
                 return;
             }
@@ -234,10 +246,12 @@ public partial class MailForm
     internal static string? SummaryLoadingStatus(int loaded) => loaded < 300
         ? "Loading message summaries..." : null;
 
-    private async Task RefreshRemainingFoldersAsync(object? activity, CancellationToken token)
+    private async Task RefreshRemainingFoldersAsync(object? activity, Task inboxChecks, CancellationToken token)
     {
         try
         {
+            await inboxChecks;
+            token.ThrowIfCancellationRequested();
             UpdateBatchActivity(activity, "Inboxes refreshed. Checking remaining folders...");
             await Task.WhenAll(accounts.ToArray().Select(account =>
                 RefreshFolderCounts(account, account.Mailbox, true, token)));
@@ -287,7 +301,10 @@ public partial class MailForm
             {
                 account.ConnectionFailed = false;
                 UpdateOfflineIndicator();
-                SetFolderCount(account, "Inbox", Math.Clamp(count.Unread + PendingUnreadDelta(account, "Inbox"), 0, count.Total), count.Total);
+                var updated = count with { Unread = Math.Clamp(count.Unread + PendingUnreadDelta(account, "Inbox"), 0, count.Total) };
+                StageFolderCount(account, "Inbox", updated);
+                if (updated != previous || NeedsFolderListRetry(account, "Inbox"))
+                    QueueFolderListRefresh(account, "Inbox");
             }
         }
         catch (Exception)

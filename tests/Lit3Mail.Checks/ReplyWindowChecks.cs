@@ -145,6 +145,29 @@ internal static partial class Program
                     drafts.Any(draft => draft.Editor.Subject == "Re: Second" && draft.Editor.To == "second@example.test" &&
                     draft.Editor.BodyRtf.Contains("Reply 1") && draft.Files.Single().FileName == "file1"),
                     "Recipients, bodies, attachments and automatic drafts remain separate");
+                var activeBody = (MailBodyEditor)Field(editors[0], "composeBody");
+                activeBody.SetPlainText("Changes since automatic save");
+                bool deleteDisabled = false;
+                using (var pickerTimer = new System.Windows.Forms.Timer { Interval = 50 })
+                {
+                    pickerTimer.Tick += (_, _) =>
+                    {
+                        var picker = Application.OpenForms.OfType<Form>().FirstOrDefault(window => window.Text == "Local Drafts");
+                        if (picker is null) return;
+                        pickerTimer.Stop();
+                        var list = picker.Controls.OfType<ListBox>().Single();
+                        list.SelectedItem = list.Items.Cast<LocalDraftEntry>().Single(item => item.Subject == "Re: First");
+                        var actions = picker.Controls.OfType<FlowLayoutPanel>().Single().Controls.OfType<Button>();
+                        deleteDisabled = !actions.Single(button => button.Text == "Delete").Enabled;
+                        actions.Single(button => button.Text == "Open").PerformClick();
+                    };
+                    pickerTimer.Start();
+                    await (Task)typeof(MailForm).GetMethod("OpenLocalDraftAsync", Instance)!.Invoke(form, null)!;
+                }
+                Check(deleteDisabled && typeof(MailForm).GetField("composeWindow", Instance)!.GetValue(form) is null &&
+                    activeBody.GetVisibleText() == "Changes since automatic save",
+                    "Local Drafts protects open replies and reuses the editor with the latest changes");
+                activeBody.SetPlainText("Reply 0");
                 using (var promptTimer = new System.Windows.Forms.Timer { Interval = 50 })
                 {
                     promptTimer.Tick += (_, _) =>
@@ -233,6 +256,17 @@ internal static partial class Program
                         foreach (int index in new[] { 1, 2 })
                         {
                             theme.SelectedIndex = index;
+                            var toolbar = (Control)Field(editor, "composeFormatting");
+                            var links = toolbar.Controls.OfType<Button>().Where(b => b.Text is "Link" or "Unlink").ToArray();
+                            var reset = toolbar.Controls.OfType<Button>().Single(b => b.Text == "Reset");
+                            Check(links.Length == 2 && links.All(b => b.BackColor == reset.BackColor &&
+                                b.ForeColor == reset.ForeColor && b.FlatStyle == FlatStyle.Flat &&
+                                (!SystemInformation.HighContrast || b.BackColor == SystemColors.Control)),
+                                $"Link and Unlink match the formatting toolbar in {theme.Text}");
+                            using var dialog = new ComposeLinkDialog("Document", "https://example.org/");
+                            Check(dialog.AcceptButton is Button apply && apply.Enabled &&
+                                apply.BackColor == saveButton.BackColor && apply.ForeColor == saveButton.ForeColor,
+                                $"Link dialog matches the {theme.Text} theme");
                             Check(buttons.All(button => button.BackColor == saveButton.BackColor &&
                                 button.ForeColor == saveButton.ForeColor && button.FlatStyle == FlatStyle.Flat &&
                                 (!SystemInformation.HighContrast || button.BackColor == SystemColors.Control)),
@@ -242,6 +276,31 @@ internal static partial class Program
                     var body = (MailBodyEditor)Field(editor, "composeBody");
                     body.Select(0, 0);
                     body.SelectedText = "Keep this";
+                    if (all)
+                    {
+                        var toolbar = (Control)Field(editor, "composeFormatting");
+                        body.Select(5, 4);
+                        body.BeginInvoke(() =>
+                        {
+                            var dialog = Application.OpenForms.OfType<ComposeLinkDialog>().Single();
+                            var address = dialog.Controls.OfType<TableLayoutPanel>().Single().Controls.OfType<TextBox>().Single(box => box.AccessibleName == "Link address");
+                            address.Text = "https://example.org/";
+                            ((Button)dialog.AcceptButton!).PerformClick();
+                        });
+                        toolbar.Controls.OfType<Button>().Single(b => b.Text == "Link").PerformClick();
+                        Check(body.GetVisibleText() == "Keep this" && body.Text.Contains("https://example.org/"),
+                            "Link dialog applies the address to the selected text");
+                        ClickLinkText(body, body.Text.LastIndexOf("this") + 1);
+                        toolbar.Controls.OfType<Button>().Single(b => b.Text == "Unlink").PerformClick();
+                        Check(body.Text == "Keep this", "Unlink button removes the destination and keeps the label");
+                        body.SetPlainText("Go https://example.org/ now");
+                        ClickLinkText(body, 12);
+                        toolbar.Controls.OfType<Button>().Single(b => b.Text == "Unlink").PerformClick();
+                        Check(body.GetVisibleText() == "Go https://example.org/ now" &&
+                            !MailBodyEditor.GetMessageContent(body.Rtf!, body.GetVisibleText()).Html!.Contains("<a "),
+                            "Unlink works after clicking an automatic link");
+                        body.SetPlainText("Keep this");
+                    }
                     body.Select(0, 4);
                     body.ToggleFormat(MailBodyEditor.Format.Bold);
                     buttons[reply ? 0 : 1].PerformClick();

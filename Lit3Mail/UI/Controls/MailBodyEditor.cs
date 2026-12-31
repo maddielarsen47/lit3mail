@@ -6,13 +6,14 @@ using System.Text;
 
 namespace Lit3Mail;
 
-internal sealed class MailBodyEditor : RichTextBox
+internal sealed partial class MailBodyEditor : RichTextBox
 {
     private const uint EmGetCharFormat = 0x043A;
     private const uint EmSetCharFormat = 0x0444;
     private const uint EmGetTextEx = 0x045E;
     private const uint EmGetParaFormat = 0x043D;
     private const uint EmSetParaFormat = 0x0447;
+    private const uint GtSelection = 2;
     private const uint GtNoHiddenText = 8;
     private const uint CfmSize = 0x80000000;
     private const int TwipsPerPoint = 20;
@@ -24,8 +25,10 @@ internal sealed class MailBodyEditor : RichTextBox
     private const ushort PfnsPeriod = 0x0200;
     private const int ScfSelection = 1;
     private const int WmPaste = 0x0302;
+    private const int WmReflectNotify = 0x204E;
+    private const int EnLink = 0x070B;
 
-    internal enum Format : uint { Bold = 1, Italic = 2, Underline = 4 }
+    internal enum Format : uint { Bold = 1, Italic = 2, Underline = 4, Link = 32 }
 
     static MailBodyEditor() => Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
@@ -117,16 +120,16 @@ internal sealed class MailBodyEditor : RichTextBox
             images.Add(new(id, "image/png", Convert.FromBase64String(match.Groups[1].Value)));
             return $"src=\"cid:{id}\"";
         });
-        return new(body, Html: html, InlineImages: images);
+        return new(body, Html: NormalizeLinks(html), InlineImages: images);
     }
 
-    internal string GetVisibleText()
+    internal string GetVisibleText(bool selectionOnly = false)
     {
         var buffer = new StringBuilder(TextLength + 1);
         var options = new GetTextOptions
         {
             BufferBytes = (uint)(buffer.Capacity * sizeof(char)),
-            Flags = GtNoHiddenText,
+            Flags = GtNoHiddenText | (selectionOnly ? GtSelection : 0),
             CodePage = 1200
         };
         SendMessage(Handle, EmGetTextEx, ref options, buffer);
@@ -191,6 +194,12 @@ internal sealed class MailBodyEditor : RichTextBox
 
     protected override bool ProcessCmdKey(ref Message message, Keys keyData)
     {
+        if (keyData is (Keys.Control | Keys.K) or (Keys.Control | Keys.Shift | Keys.K))
+        {
+            if (keyData.HasFlag(Keys.Shift)) RemoveLink();
+            else EditLink();
+            return true;
+        }
         if (keyData == Keys.F7)
         {
             ShowProofing();
@@ -223,6 +232,14 @@ internal sealed class MailBodyEditor : RichTextBox
 
     protected override void WndProc(ref Message message)
     {
+        // WinForms consumes EN_LINK before RichEdit can position the caret.
+        // Leave ordinary clicks and drags to RichEdit. Only Ctrl activates links.
+        if (message.Msg == WmReflectNotify && message.LParam != 0 && ModifierKeys != Keys.Control &&
+            Marshal.ReadInt32(message.LParam, 2 * IntPtr.Size) == EnLink) // NMHDR.code
+        {
+            message.Result = IntPtr.Zero;
+            return;
+        }
         if (message.Msg == WmPaste)
         {
             PasteClipboard();
